@@ -128,6 +128,46 @@ class MACQASSettings(BaseSettings):
         description="Start the background Redis worker inside the FastAPI lifespan.",
     )
 
+    # Iteration 3: Debate, Consensus & Dashboard Settings
+    enable_consensus_debate: bool = Field(
+        default=True,
+        description="Enable multi-round cross-examination debate and consensus routing.",
+    )
+    consensus_threshold: float = Field(
+        default=0.7,
+        ge=0.0,
+        le=1.0,
+        description="Weighted voting acceptance threshold.",
+    )
+    similarity_threshold: float = Field(
+        default=0.8,
+        ge=0.0,
+        le=1.0,
+        description="Minimum normalized description similarity to cluster peer claims.",
+    )
+    auto_post_threshold: float = Field(
+        default=0.8,
+        ge=0.0,
+        le=1.0,
+        description="Consensus confidence threshold for auto-posting inline PR comments.",
+    )
+    human_review_threshold: float = Field(
+        default=0.5,
+        ge=0.0,
+        le=1.0,
+        description="Minimum consensus confidence to flag for human review (below is discarded).",
+    )
+    max_debate_rounds: int = Field(
+        default=3,
+        ge=1,
+        le=3,
+        description="Hard upper limit on multi-agent debate rounds (max 3 to protect CR_07).",
+    )
+    github_oauth_client_id: str = Field(
+        default="macqas-dev-oauth-client",
+        description="GitHub OAuth App client ID for Dashboard Project Lead login stub.",
+    )
+
     @field_validator("llm_do_sample")
     @classmethod
     def _enforce_no_sampling(cls, value: bool) -> bool:

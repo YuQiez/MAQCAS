@@ -60,6 +60,7 @@ class AgentFinding(BaseModel):
 
     model_config = ConfigDict(extra="ignore")
 
+    claim_id: str = Field(default="", description="Deterministic claim identifier assigned during debate.")
     claim: str = Field(..., min_length=3, description="Concise claim/title of the detected issue.")
     file_path: str = Field(..., min_length=1, description="Repository-relative file path.")
     line_start: int = Field(..., ge=1, description="Inclusive 1-based starting line number.")
@@ -148,6 +149,51 @@ class MultiAgentReviewResult(BaseModel):
     def findings_by_role(self, role: AgentRole) -> list[AgentFinding]:
         """Return findings produced by a specific agent role in deterministic order."""
         return [item for item in self.sorted_findings() if item.agent_role == role]
+
+
+class CrossExamStance(str, Enum):
+    """Peer agent stance on another agent's claim during Round 2+ cross-examination."""
+
+    CORROBORATE = "corroborate"
+    REBUT = "rebut"
+    ABSTAIN = "abstain"
+
+
+class CrossExamResponseItem(BaseModel):
+    """Structured cross-examination rebuttal, corroboration, or abstention referencing a claim_id."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    claim_id: str = Field(..., min_length=1)
+    stance: CrossExamStance
+    adjusted_confidence: float = Field(..., ge=0.0, le=1.0)
+    rationale: str = Field(..., min_length=3)
+    counter_evidence: str = Field(default="")
+    reviewer_role: AgentRole
+
+
+class DebateRoundRecord(BaseModel):
+    """Summary of one debate round (Round 1 independent analysis or Round 2+ cross-examination)."""
+
+    round_number: int = Field(..., ge=1, le=3)
+    new_claims: list[AgentFinding] = Field(default_factory=list)
+    responses: list[CrossExamResponseItem] = Field(default_factory=list)
+    max_confidence_shift: float = Field(default=0.0, ge=0.0)
+    tokens_estimated: int = Field(default=0, ge=0)
+    converged: bool = Field(default=False)
+    convergence_reason: str = Field(default="")
+
+
+class DebateTranscript(BaseModel):
+    """Complete multi-round debate transcript capped at max 3 rounds (CR_07)."""
+
+    rounds: list[DebateRoundRecord] = Field(default_factory=list)
+    final_claims: list[AgentFinding] = Field(default_factory=list)
+    all_responses: list[CrossExamResponseItem] = Field(default_factory=list)
+    total_tokens_estimated: int = Field(default=0, ge=0)
+    converged: bool = Field(default=False)
+    convergence_reason: str = Field(default="")
+    rounds_executed: int = Field(default=0, ge=0, le=3)
 
 
 class SecurityFinding(BaseModel):

@@ -11,8 +11,10 @@ from src.agents.schemas import (
     AgentFinding,
     AgentReviewResult,
     AgentRole,
+    DebateTranscript,
     MultiAgentReviewResult,
 )
+from src.consensus.engine import ConsensusOutcome
 from src.parser.models import ParsedPRContext
 
 
@@ -33,6 +35,8 @@ class SessionMemory:
     parsed_context: ParsedPRContext | None = None
     agent_results: dict[AgentRole, AgentReviewResult] = field(default_factory=dict)
     findings: list[AgentFinding] = field(default_factory=list)
+    debate_transcript: DebateTranscript | None = None
+    consensus_outcome: ConsensusOutcome | None = None
     comment_body: str | None = None
     inline_comments_posted: int = 0
     cleaned: bool = False
@@ -118,6 +122,17 @@ class SessionMemory:
             res.findings.clear()
         self.agent_results.clear()
         self.findings.clear()
+        if self.debate_transcript is not None:
+            self.debate_transcript.rounds.clear()
+            self.debate_transcript.final_claims.clear()
+            self.debate_transcript.all_responses.clear()
+            self.debate_transcript = None
+        if self.consensus_outcome is not None:
+            self.consensus_outcome.decisions.clear()
+            self.consensus_outcome.auto_post_findings.clear()
+            self.consensus_outcome.human_review_findings.clear()
+            self.consensus_outcome.discarded_findings.clear()
+            self.consensus_outcome = None
         self.comment_body = None
         self.inline_comments_posted = 0
         self.cleaned = True

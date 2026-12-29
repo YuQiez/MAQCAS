@@ -13,9 +13,15 @@ from src.agents.llm_client import CommercialLLMClient
 from src.agents.performance_agent import PerformanceAgent
 from src.agents.security_agent import SecurityAgent
 from src.config.settings import MACQASSettings, get_settings
+from src.consensus.audit import AuditStore
+from src.consensus.config import ConsensusConfig
+from src.consensus.engine import ConsensusEngine
+from src.consensus.meta_agent import MetaAgent
+from src.dashboard.router import dashboard_router
 from src.fulfillment.commenter import GitHubCommenter
 from src.ingestion.queue import RedisReviewQueue, ReviewQueue
 from src.ingestion.webhook import router as webhook_router
+from src.orchestrator.debate import DebateEngine
 from src.orchestrator.runner import ReviewOrchestrator
 from src.parser.github_client import GitHubRestClient
 
@@ -24,9 +30,13 @@ def create_app(
     settings: MACQASSettings | None = None,
     queue: ReviewQueue | None = None,
     orchestrator: ReviewOrchestrator | None = None,
+    audit_store: AuditStore | None = None,
+    consensus_config: ConsensusConfig | None = None,
 ) -> FastAPI:
     """Create and configure the MACQAS FastAPI application."""
     resolved_settings = settings or get_settings()
+    resolved_audit_store = audit_store or AuditStore()
+    resolved_consensus_config = consensus_config or ConsensusConfig.from_settings(resolved_settings)
 
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
@@ -36,6 +46,8 @@ def create_app(
             queue_key=resolved_settings.redis_queue_key,
         )
         application.state.review_queue = active_queue
+        application.state.audit_store = resolved_audit_store
+        application.state.consensus_config = resolved_consensus_config
 
         github_client: GitHubRestClient | None = None
         llm_client: CommercialLLMClient | None = None
@@ -57,12 +69,30 @@ def create_app(
             performance_agent = PerformanceAgent(llm_client=llm_client, settings=resolved_settings)
             clean_code_agent = CleanCodeAgent(llm_client=llm_client, settings=resolved_settings)
             commenter = GitHubCommenter(github_client=github_client)
+
+            debate_engine: DebateEngine | None = None
+            consensus_engine: ConsensusEngine | None = None
+            if resolved_settings.enable_consensus_debate:
+                meta_agent = MetaAgent(llm_client=llm_client, settings=resolved_settings)
+                debate_engine = DebateEngine(
+                    max_rounds=resolved_consensus_config.max_debate_rounds,
+                    confidence_shift_threshold=resolved_consensus_config.convergence_confidence_delta,
+                    token_budget=resolved_settings.token_budget,
+                )
+                consensus_engine = ConsensusEngine(
+                    config=resolved_consensus_config,
+                    meta_agent=meta_agent,
+                )
+
             active_orchestrator = ReviewOrchestrator(
                 settings=resolved_settings,
                 github_client=github_client,
                 security_agent=security_agent,
                 performance_agent=performance_agent,
                 clean_code_agent=clean_code_agent,
+                debate_engine=debate_engine,
+                consensus_engine=consensus_engine,
+                audit_store=resolved_audit_store,
                 commenter=commenter,
             )
 
@@ -90,8 +120,8 @@ def create_app(
 
     application = FastAPI(
         title=resolved_settings.app_name,
-        version="0.2.0",
-        description="Multi-Agent Code Quality Assurance System (Iteration 2 - Multi-Agent Team)",
+        version="0.3.0",
+        description="Multi-Agent Code Quality Assurance System (Iteration 3 - Dashboard & Consensus)",
         lifespan=lifespan,
     )
 
@@ -99,6 +129,7 @@ def create_app(
         application.dependency_overrides[get_settings] = lambda: resolved_settings
 
     application.include_router(webhook_router)
+    application.include_router(dashboard_router)
 
     @application.get("/health", tags=["system"])
     async def health() -> dict[str, object]:
@@ -108,6 +139,7 @@ def create_app(
             "token_budget": resolved_settings.token_budget,
             "max_concurrent_reviews": resolved_settings.max_concurrent_reviews,
             "agents": ["security", "performance", "clean_code"],
+            "consensus_enabled": resolved_settings.enable_consensus_debate,
         }
 
     return application

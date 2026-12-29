@@ -12,7 +12,12 @@ from src.agents.llm_client import (
     DeterministicLLMRequest,
     DeterministicLLMResponse,
 )
-from src.agents.schemas import AgentFinding, AgentReviewResult, AgentRole
+from src.agents.schemas import (
+    AgentFinding,
+    AgentReviewResult,
+    AgentRole,
+    CrossExamResponseItem,
+)
 from src.config.settings import MACQASSettings
 from src.parser.diff_parser import estimate_tokens
 from src.parser.models import ParsedPRContext
@@ -70,15 +75,15 @@ class BaseAgent(ABC, Generic[TResult]):
             f"{context.rendered_diff or '[No reviewable text diff in this pull request]'}"
         )
 
-    async def _invoke_deterministic_json(
+    async def _invoke_deterministic_prompt(
         self,
-        context: ParsedPRContext,
+        system_prompt: str,
+        user_prompt: str,
         token_budget_override: int | None = None,
     ) -> tuple[dict[str, Any], DeterministicLLMResponse, int]:
         """Validate token budget, invoke deterministic LLM, and strictly parse a JSON object."""
-        user_prompt = self.build_user_prompt(context)
         estimated_total = (
-            estimate_tokens(self.system_prompt)
+            estimate_tokens(system_prompt)
             + estimate_tokens(user_prompt)
             + self._settings.llm_max_output_tokens
         )
@@ -94,7 +99,7 @@ class BaseAgent(ABC, Generic[TResult]):
             )
 
         request = DeterministicLLMRequest(
-            system_prompt=self.system_prompt,
+            system_prompt=system_prompt,
             user_prompt=user_prompt,
             model=self._settings.llm_model,
             temperature=self._settings.llm_temperature,
@@ -119,6 +124,128 @@ class BaseAgent(ABC, Generic[TResult]):
             )
 
         return parsed_json, response, estimated_total
+
+    async def _invoke_deterministic_json(
+        self,
+        context: ParsedPRContext,
+        token_budget_override: int | None = None,
+    ) -> tuple[dict[str, Any], DeterministicLLMResponse, int]:
+        """Validate token budget, invoke deterministic LLM on diff context, and parse JSON."""
+        user_prompt = self.build_user_prompt(context)
+        return await self._invoke_deterministic_prompt(
+            system_prompt=self.system_prompt,
+            user_prompt=user_prompt,
+            token_budget_override=token_budget_override,
+        )
+
+    def build_cross_exam_system_prompt(self) -> str:
+        """Deterministic cross-examination prompt for Round 2+ peer review."""
+        return (
+            f"You are the MACQAS {self.agent_role.value.replace('_', ' ').title()} Agent "
+            "participating in a structured multi-agent cross-examination round.\n"
+            "Review peer claims strictly against the supplied PR diff.\n"
+            "For each peer claim, issue a stance (`corroborate`, `rebut`, or `abstain`), "
+            "your `adjusted_confidence` (0.0 to 1.0), concise `rationale`, and optional "
+            "`counter_evidence` referencing the exact `claim_id`.\n"
+            "Optionally list `new_claims` only if you uncovered a material, previously unraised defect.\n"
+            "Output ONLY valid JSON matching:\n"
+            '{"responses": [{"claim_id": "claim-1", "stance": "corroborate|rebut|abstain", '
+            '"adjusted_confidence": 0.9, "rationale": "string", "counter_evidence": "string"}], '
+            '"new_claims": []}'
+        )
+
+    def build_cross_exam_user_prompt(
+        self,
+        context: ParsedPRContext,
+        peer_claims: list[AgentFinding],
+        round_number: int,
+    ) -> str:
+        """Format peer claims and normalized diff context for Round 2+ cross-examination."""
+        serialized_claims = [
+            {
+                "claim_id": claim.claim_id,
+                "agent_role": claim.agent_role.value,
+                "file_path": claim.file_path,
+                "line_start": claim.line_start,
+                "line_end": claim.line_end,
+                "severity": claim.severity.value,
+                "confidence": claim.confidence,
+                "claim": claim.claim,
+                "evidence": claim.evidence,
+            }
+            for claim in peer_claims
+        ]
+        return (
+            f"Cross-Examination Round: {round_number}\n"
+            f"Your Role: {self.agent_role.value}\n"
+            f"Repository: {context.repo_full_name} PR #{context.pr_number} ({context.head_sha[:7]})\n\n"
+            "Peer Claims to Cross-Examine:\n"
+            f"{json.dumps(serialized_claims, indent=2)}\n\n"
+            "Normalized Diff:\n"
+            f"{context.rendered_diff}"
+        )
+
+    async def cross_examine(
+        self,
+        context: ParsedPRContext,
+        peer_claims: list[AgentFinding],
+        round_number: int,
+        token_budget_override: int | None = None,
+    ) -> tuple[list[CrossExamResponseItem], list[AgentFinding], int]:
+        """Execute Round 2+ cross-examination against peer claims and return validated responses."""
+        if not peer_claims or not context.rendered_diff.strip():
+            return [], [], 0
+
+        system_prompt = self.build_cross_exam_system_prompt()
+        user_prompt = self.build_cross_exam_user_prompt(
+            context=context,
+            peer_claims=peer_claims,
+            round_number=round_number,
+        )
+        parsed_json, response, estimated_total = await self._invoke_deterministic_prompt(
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            token_budget_override=token_budget_override,
+        )
+
+        valid_claim_ids = {claim.claim_id for claim in peer_claims if claim.claim_id}
+        raw_responses = parsed_json.get("responses", [])
+        if not isinstance(raw_responses, list):
+            raise ValueError(
+                f"{self.__class__.__name__} expected 'responses' to be a JSON list."
+            )
+
+        validated_responses: list[CrossExamResponseItem] = []
+        for raw_item in raw_responses:
+            if not isinstance(raw_item, dict):
+                raise ValueError(
+                    f"{self.__class__.__name__} expected each cross-exam response to be an object."
+                )
+            entry = dict(raw_item)
+            entry.setdefault("reviewer_role", self.agent_role.value)
+            item = CrossExamResponseItem.model_validate(entry)
+            if valid_claim_ids and item.claim_id not in valid_claim_ids:
+                continue
+            validated_responses.append(item)
+
+        raw_new_claims = parsed_json.get("new_claims", [])
+        if not isinstance(raw_new_claims, list):
+            raise ValueError(
+                f"{self.__class__.__name__} expected 'new_claims' to be a JSON list."
+            )
+
+        validated_new_claims: list[AgentFinding] = []
+        for raw_claim in raw_new_claims:
+            if not isinstance(raw_claim, dict):
+                raise ValueError(
+                    f"{self.__class__.__name__} expected each new_claim entry to be an object."
+                )
+            entry = dict(raw_claim)
+            entry.setdefault("agent_role", self.agent_role.value)
+            validated_new_claims.append(AgentFinding.model_validate(entry))
+
+        tokens_used = response.total_tokens if response.total_tokens > 0 else estimated_total
+        return validated_responses, validated_new_claims, tokens_used
 
     def _parse_standard_agent_result(
         self,

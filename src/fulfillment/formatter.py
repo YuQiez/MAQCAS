@@ -12,6 +12,8 @@ from src.agents.schemas import (
     SecurityReviewResult,
     Severity,
 )
+from src.consensus.audit import ConsensusAuditRecord
+from src.consensus.engine import ConsensusFinding, ConsensusOutcome
 from src.parser.models import ParsedPRContext, TokenBudgetReport
 
 SEVERITY_DISPLAY: list[tuple[Severity, str]] = [
@@ -246,6 +248,163 @@ def format_multi_agent_summary_comment(
             )
             if item.remediation:
                 lines.append(f"- **Remediation:** {item.remediation}")
+            lines.append("")
+
+    return "\n".join(lines).rstrip()
+
+
+def format_consensus_inline_comment(decision: ConsensusFinding) -> str:
+    """Format a consensus-approved finding (>= 0.8) for inline GitHub PR commenting."""
+    finding = decision.finding
+    role_label = finding.agent_role.value.replace("_", " ").upper()
+    tag_str = _format_tags(
+        owasp_category=finding.owasp_category,
+        cwe_id=finding.cwe_id,
+        rule_id=finding.rule_id,
+    )
+    confidence_pct = f"{decision.consensus_confidence * 100:.0f}%"
+    supporters = ", ".join(r.value.replace("_", " ").title() for r in decision.supporting_roles) or role_label
+    verdict_badge = decision.final_verdict.upper()
+
+    lines = [
+        f"**[{finding.severity.value.upper()}][{role_label}]** {finding.claim}{tag_str}",
+        "",
+        f"- **Consensus Verdict:** `{verdict_badge}` | **Consensus Confidence:** `{confidence_pct}` | **Supporters:** {supporters}",
+        f"- **Rationale:** {decision.rationale}",
+        f"- **Evidence:** {finding.evidence}",
+    ]
+    if decision.arbitration is not None:
+        lines.append(
+            f"- **Meta-Agent Arbitration:** `{decision.arbitration.verdict.upper()}` — "
+            f"{decision.arbitration.rationale}"
+        )
+    if finding.remediation:
+        lines.append(f"- **Remediation:** {finding.remediation}")
+    return "\n".join(lines)
+
+
+def build_consensus_inline_comments(
+    decisions: list[ConsensusFinding],
+    parsed_context: ParsedPRContext | None,
+) -> tuple[list[dict[str, Any]], list[ConsensusFinding]]:
+    """Map auto-postable consensus decisions (>= 0.8) onto valid right-side diff lines."""
+    if parsed_context is None:
+        return [], list(decisions)
+
+    inline_comments: list[dict[str, Any]] = []
+    unmapped: list[ConsensusFinding] = []
+
+    for decision in decisions:
+        finding = decision.finding
+        resolved = parsed_context.resolve_inline_line_range(
+            file_path=finding.file_path,
+            line_start=finding.line_start,
+            line_end=finding.line_end,
+        )
+        if resolved is None:
+            unmapped.append(decision)
+            continue
+
+        resolved_start, resolved_end = resolved
+        payload: dict[str, Any] = {
+            "path": finding.file_path.lstrip("./"),
+            "side": "RIGHT",
+            "line": resolved_end,
+            "body": format_consensus_inline_comment(decision),
+        }
+        if resolved_start < resolved_end:
+            payload["start_line"] = resolved_start
+            payload["start_side"] = "RIGHT"
+        inline_comments.append(payload)
+
+    return inline_comments, unmapped
+
+
+def format_consensus_summary_comment(
+    outcome: ConsensusOutcome,
+    audit: ConsensusAuditRecord,
+    model_used: str = "",
+    deterministic_seed: int = 42,
+    budget_report: TokenBudgetReport | None = None,
+    inline_fallback_notice: bool = False,
+) -> str:
+    """Render a consensus-backed GitHub PR summary with verdict, confidence, and rationale."""
+    short_sha = audit.head_sha[:7]
+    lines: list[str] = [
+        "## MACQAS Consensus Code Review",
+        "",
+        f"**Commit:** `{short_sha}` | **Debate Rounds:** `{audit.debate_rounds_executed}` | "
+        f"**Auto-Posted:** `{len(outcome.auto_post_findings)}` | "
+        f"**Human Review:** `{len(outcome.human_review_findings)}` | "
+        f"**Discarded:** `{len(outcome.discarded_findings)}` | "
+        f"**Meta-Arbitrations:** `{outcome.meta_arbitrations_triggered}`",
+        f"**Model:** `{model_used or 'deterministic'}` (`temp=0`, `seed={deterministic_seed}`) | "
+        f"**Tokens:** `{audit.total_tokens_used:,} / {audit.token_budget_limit:,}`",
+        "",
+    ]
+
+    if audit.convergence_reason:
+        lines.append(f"**Debate Convergence:** {audit.convergence_reason}")
+        lines.append("")
+
+    if budget_report and budget_report.truncated:
+        lines.append(
+            f"> **Token Budget Notice (`CR_07`):** Diff context was deterministically truncated to "
+            f"stay within the `{budget_report.budget_limit:,}`-token multi-round budget."
+        )
+        lines.append("")
+
+    if inline_fallback_notice:
+        lines.append(
+            "> **Inline Comment Fallback:** GitHub rejected one or more inline line positions; "
+            "all consensus findings are preserved in this summary comment."
+        )
+        lines.append("")
+
+    if not outcome.auto_post_findings and not outcome.human_review_findings:
+        lines.append(
+            "Consensus review completed with no high- or medium-confidence defects requiring action."
+        )
+        return "\n".join(lines)
+
+    if outcome.auto_post_findings:
+        lines.append("### Agreed Consensus Findings (Auto-Posted, Confidence >= 80%)")
+        lines.append("")
+        for idx, dec in enumerate(outcome.auto_post_findings, start=1):
+            f = dec.finding
+            span = _format_line_span(f.line_start, f.line_end)
+            tags = _format_tags(f.owasp_category, f.cwe_id, f.rule_id)
+            conf_pct = f"{dec.consensus_confidence * 100:.0f}%"
+            lines.extend(
+                [
+                    f"#### {idx}. [{f.severity.value.upper()}][{f.agent_role.value.upper()}] {f.claim}{tags}",
+                    f"- **Location:** `{f.file_path}:{span}`",
+                    f"- **Consensus Verdict:** `{dec.final_verdict.upper()}` | **Confidence:** `{conf_pct}`",
+                    f"- **Rationale:** {dec.rationale}",
+                    f"- **Evidence:** {f.evidence}",
+                ]
+            )
+            if f.remediation:
+                lines.append(f"- **Remediation:** {f.remediation}")
+            lines.append("")
+
+    if outcome.human_review_findings:
+        lines.append("### Flagged for Human Review (Confidence 50%–79%)")
+        lines.append("")
+        for idx, dec in enumerate(outcome.human_review_findings, start=1):
+            f = dec.finding
+            span = _format_line_span(f.line_start, f.line_end)
+            conf_pct = f"{dec.consensus_confidence * 100:.0f}%"
+            lines.extend(
+                [
+                    f"#### {idx}. [{f.severity.value.upper()}][{f.agent_role.value.upper()}] {f.claim}",
+                    f"- **Location:** `{f.file_path}:{span}`",
+                    f"- **Consensus Verdict:** `{dec.final_verdict.upper()}` | **Confidence:** `{conf_pct}`",
+                    f"- **Rationale:** {dec.rationale}",
+                ]
+            )
+            if f.remediation:
+                lines.append(f"- **Remediation:** {f.remediation}")
             lines.append("")
 
     return "\n".join(lines).rstrip()
