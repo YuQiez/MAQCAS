@@ -11,6 +11,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 from pydantic import ValidationError
 
 from src.config.settings import MACQASSettings, get_settings
+from src.consensus.audit import AuditStore, WebhookActivityEvent
 from src.ingestion.models import (
     SUPPORTED_PR_ACTIONS,
     GitHubPullRequestWebhookPayload,
@@ -55,6 +56,33 @@ def get_review_queue(request: Request) -> ReviewQueue:
     return queue
 
 
+def _record_webhook_activity(
+    request: Request,
+    *,
+    delivery_id: str | None,
+    event_type: str,
+    action: str,
+    status_label: Literal["enqueued", "ignored", "rejected"],
+    reason: str,
+    repo_full_name: str = "",
+    pr_number: int | None = None,
+) -> None:
+    """Publish a sanitized webhook event into the Dashboard live activity feed if initialized."""
+    store: AuditStore | None = getattr(request.app.state, "audit_store", None)
+    if store is not None:
+        store.record_webhook_event(
+            WebhookActivityEvent(
+                delivery_id=delivery_id or "",
+                event_type=event_type or "unknown",
+                action=action,
+                repo_full_name=repo_full_name,
+                pr_number=pr_number,
+                status=status_label,
+                reason=reason,
+            )
+        )
+
+
 @router.post("/github", response_model=WebhookResponse)
 async def github_webhook(
     request: Request,
@@ -75,16 +103,33 @@ async def github_webhook(
         )
 
     if not verify_github_signature(raw_body, x_hub_signature_256, secret):
+        _record_webhook_activity(
+            request,
+            delivery_id=x_github_delivery,
+            event_type=x_github_event or "unknown",
+            action="",
+            status_label="rejected",
+            reason="Invalid or missing HMAC-SHA256 signature.",
+        )
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or missing GitHub webhook signature.",
         )
 
     if x_github_event != "pull_request":
+        reason = f"Unsupported GitHub event: {x_github_event or 'missing'}"
+        _record_webhook_activity(
+            request,
+            delivery_id=x_github_delivery,
+            event_type=x_github_event or "missing",
+            action="",
+            status_label="ignored",
+            reason=reason,
+        )
         response.status_code = status.HTTP_200_OK
         return WebhookResponse(
             status="ignored",
-            reason=f"Unsupported GitHub event: {x_github_event or 'missing'}",
+            reason=reason,
             delivery_id=x_github_delivery,
         )
 
@@ -98,10 +143,19 @@ async def github_webhook(
 
     action = raw_json.get("action")
     if action not in SUPPORTED_PR_ACTIONS:
+        reason = f"Ignored pull_request action: {action}"
+        _record_webhook_activity(
+            request,
+            delivery_id=x_github_delivery,
+            event_type="pull_request",
+            action=str(action or ""),
+            status_label="ignored",
+            reason=reason,
+        )
         response.status_code = status.HTTP_200_OK
         return WebhookResponse(
             status="ignored",
-            reason=f"Ignored pull_request action: {action}",
+            reason=reason,
             delivery_id=x_github_delivery,
         )
 
@@ -125,6 +179,16 @@ async def github_webhook(
         pr_url=payload.pull_request.html_url,
     )
     await queue.enqueue(job)
+    _record_webhook_activity(
+        request,
+        delivery_id=x_github_delivery,
+        event_type="pull_request",
+        action=valid_action,
+        status_label="enqueued",
+        reason="Pull request queued for MACQAS review.",
+        repo_full_name=job.repo_full_name,
+        pr_number=job.pr_number,
+    )
 
     response.status_code = status.HTTP_202_ACCEPTED
     return WebhookResponse(

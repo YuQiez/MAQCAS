@@ -1,57 +1,58 @@
-"""PR review orchestrator with bounded concurrency (CR_08) and ephemeral cleanup (CR_09)."""
+"""PR review orchestrator supporting Iteration 1, 2, and 3 (Debate + Consensus + Audit)."""
 
 from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from collections.abc import Callable
-from dataclasses import dataclass, field
 from typing import Any
 
-from src.agents.schemas import SecurityReviewResult
+from src.agents.base import BaseAgent
+from src.agents.clean_code_agent import CleanCodeAgent
+from src.agents.performance_agent import PerformanceAgent
+from src.agents.schemas import (
+    AgentReviewResult,
+    DebateTranscript,
+    MultiAgentReviewResult,
+    SecurityReviewResult,
+)
 from src.agents.security_agent import SECURITY_AGENT_SYSTEM_PROMPT, SecurityAgent
 from src.config.settings import MACQASSettings
+from src.consensus.audit import (
+    AuditStore,
+    ConsensusAuditRecord,
+    build_consensus_audit_record,
+)
+from src.consensus.engine import ConsensusEngine, ConsensusOutcome
 from src.fulfillment.commenter import GitHubCommenter
 from src.ingestion.models import ReviewJob
 from src.ingestion.queue import ReviewQueue
+from src.orchestrator.debate import DebateEngine
+from src.orchestrator.memory import SessionMemory
 from src.parser.diff_parser import (
     detect_language,
     estimate_tokens,
     normalize_and_budget_pr_files,
 )
 from src.parser.github_client import GitHubClientProtocol
-from src.parser.models import ParsedPRContext
 
 logger = logging.getLogger(__name__)
 
+# Backward-compatible Iteration 1 alias.
+EphemeralReviewSession = SessionMemory
 
-@dataclass
-class EphemeralReviewSession:
-    """In-memory container for all transient PR artifacts of a single review run (CR_09)."""
 
-    job_id: str
-    raw_files: list[dict[str, Any]] = field(default_factory=list)
-    file_contents: dict[str, str] = field(default_factory=dict)
-    parsed_context: ParsedPRContext | None = None
-    comment_body: str | None = None
-    cleaned: bool = False
+class ConsensusReviewResult(MultiAgentReviewResult):
+    """Multi-agent review result enriched with DebateTranscript, ConsensusOutcome, and AuditRecord."""
 
-    def cleanup(self) -> None:
-        """Wipe all transient PR diffs, source contents, and rendered text from memory."""
-        for item in self.raw_files:
-            if isinstance(item, dict):
-                item.clear()
-        self.raw_files.clear()
-        self.file_contents.clear()
-        if self.parsed_context is not None:
-            self.parsed_context.wipe()
-            self.parsed_context = None
-        self.comment_body = None
-        self.cleaned = True
+    debate_transcript: DebateTranscript
+    consensus_outcome: ConsensusOutcome
+    audit_record: ConsensusAuditRecord
 
 
 class ReviewOrchestrator:
-    """Coordinates fetch -> parse/budget -> Security Agent -> PR comment -> ephemeral cleanup."""
+    """Coordinates fetch -> parse/budget -> agents/debate/consensus -> PR fulfillment -> CR_09 cleanup."""
 
     def __init__(
         self,
@@ -59,15 +60,49 @@ class ReviewOrchestrator:
         github_client: GitHubClientProtocol,
         security_agent: SecurityAgent,
         commenter: GitHubCommenter,
-        on_session_cleanup: Callable[[EphemeralReviewSession], None] | None = None,
+        performance_agent: PerformanceAgent | None = None,
+        clean_code_agent: CleanCodeAgent | None = None,
+        debate_engine: DebateEngine | None = None,
+        consensus_engine: ConsensusEngine | None = None,
+        audit_store: AuditStore | None = None,
+        on_session_cleanup: Callable[[SessionMemory], None] | None = None,
     ) -> None:
         self._settings = settings
         self._github_client = github_client
         self._security_agent = security_agent
+        self._performance_agent = performance_agent
+        self._clean_code_agent = clean_code_agent
+        self._debate_engine = debate_engine
+        self._consensus_engine = consensus_engine
+        self._audit_store = audit_store
         self._commenter = commenter
         self._on_session_cleanup = on_session_cleanup
         self._semaphore = asyncio.Semaphore(settings.max_concurrent_reviews)
-        self._active_sessions: dict[str, EphemeralReviewSession] = {}
+        self._active_sessions: dict[str, SessionMemory] = {}
+
+    @property
+    def active_agents(self) -> list[BaseAgent[Any]]:
+        """Ordered list of active specialized agents configured on this orchestrator."""
+        agents: list[BaseAgent[Any]] = [self._security_agent]
+        if self._performance_agent is not None:
+            agents.append(self._performance_agent)
+        if self._clean_code_agent is not None:
+            agents.append(self._clean_code_agent)
+        return agents
+
+    @property
+    def is_multi_agent_enabled(self) -> bool:
+        """True when specialized Iteration 2 agents are configured alongside SecurityAgent."""
+        return len(self.active_agents) > 1
+
+    @property
+    def is_consensus_enabled(self) -> bool:
+        """True when Iteration 3 debate + consensus engines are configured."""
+        return (
+            self.is_multi_agent_enabled
+            and self._debate_engine is not None
+            and self._consensus_engine is not None
+        )
 
     @property
     def active_session_count(self) -> int:
@@ -80,15 +115,42 @@ class ReviewOrchestrator:
         return self._settings.max_concurrent_reviews
 
     def _reserved_prompt_overhead(self) -> int:
-        """Reserve tokens for system prompt, wrapper metadata, and structured JSON output."""
+        """Reserve tokens for single-agent SecurityAgent mode (Iteration 1 compatibility)."""
         system_tokens = estimate_tokens(SECURITY_AGENT_SYSTEM_PROMPT)
         wrapper_margin = 512
         return system_tokens + wrapper_margin + self._settings.llm_max_output_tokens
 
-    async def process_job(self, job: ReviewJob) -> SecurityReviewResult:
-        """Execute a single PR security review and guarantee ephemeral cleanup in `finally`."""
+    def _compute_multi_agent_diff_budget(self, rounds_multiplier: int = 1) -> tuple[int, int]:
+        """Compute `(shared_context_budget, max_overhead)` respecting aggregate CR_07 100k cap."""
+        agents = self.active_agents
+        num_calls = len(agents) * max(1, rounds_multiplier)
+        overheads = [agent.estimate_overhead_tokens() for agent in agents]
+        meta_reserve = 6_000 if rounds_multiplier > 1 else 0
+        total_overhead = sum(overheads) * max(1, rounds_multiplier) + meta_reserve
+        remaining_for_diffs = self._settings.token_budget - total_overhead
+        if remaining_for_diffs <= 0:
+            raise ValueError(
+                f"Combined agent prompt/output overhead ({total_overhead}) exceeds "
+                f"token_budget ({self._settings.token_budget})."
+            )
+        per_call_diff_tokens = remaining_for_diffs // num_calls
+        max_overhead = max(overheads)
+        shared_context_budget = per_call_diff_tokens + max_overhead
+        return shared_context_budget, max_overhead
+
+    async def process_job(
+        self,
+        job: ReviewJob,
+    ) -> SecurityReviewResult | MultiAgentReviewResult | ConsensusReviewResult:
+        """Execute a PR review and guarantee ephemeral SessionMemory cleanup in `finally`."""
         async with self._semaphore:
-            session = EphemeralReviewSession(job_id=job.job_id)
+            started_at = time.monotonic()
+            session = SessionMemory(
+                job_id=job.job_id,
+                repo_full_name=job.repo_full_name,
+                pr_number=job.pr_number,
+                head_sha=job.head_sha,
+            )
             self._active_sessions[job.job_id] = session
             try:
                 session.raw_files = await self._github_client.get_pr_files(
@@ -99,38 +161,208 @@ class ReviewOrchestrator:
                 if self._settings.fetch_python_file_contents:
                     await self._fetch_python_sources(job=job, session=session)
 
-                session.parsed_context = normalize_and_budget_pr_files(
-                    repo_full_name=job.repo_full_name,
-                    pr_number=job.pr_number,
-                    head_sha=job.head_sha,
-                    raw_files=session.raw_files,
-                    file_contents=session.file_contents,
-                    token_budget=self._settings.token_budget,
-                    reserved_overhead_tokens=self._reserved_prompt_overhead(),
-                )
+                if not self.is_multi_agent_enabled:
+                    return await self._process_single_agent(job=job, session=session)
 
-                result = await self._security_agent.analyze(session.parsed_context)
+                if self.is_consensus_enabled:
+                    return await self._process_consensus_debate(
+                        job=job,
+                        session=session,
+                        started_at=started_at,
+                    )
 
-                comment_body, _ = await self._commenter.post_review(
-                    repo_full_name=job.repo_full_name,
-                    pr_number=job.pr_number,
-                    head_sha=job.head_sha,
-                    result=result,
-                    budget_report=session.parsed_context.budget_report,
-                )
-                session.comment_body = comment_body
-                return result
+                return await self._process_multi_agent(job=job, session=session)
             finally:
-                # CR_09: Always wipe transient PR diffs/contents on completion or error.
-                session.cleanup()
+                # CR_09: Always wipe transient PR diffs, contents, and findings on completion or error.
+                session.wipe()
                 self._active_sessions.pop(job.job_id, None)
                 if self._on_session_cleanup is not None:
                     self._on_session_cleanup(session)
 
+    async def _process_single_agent(
+        self,
+        job: ReviewJob,
+        session: SessionMemory,
+    ) -> SecurityReviewResult:
+        """Iteration 1 compatible SecurityAgent-only review path."""
+        parsed_context = normalize_and_budget_pr_files(
+            repo_full_name=job.repo_full_name,
+            pr_number=job.pr_number,
+            head_sha=job.head_sha,
+            raw_files=session.raw_files,
+            file_contents=session.file_contents,
+            token_budget=self._settings.token_budget,
+            reserved_overhead_tokens=self._reserved_prompt_overhead(),
+        )
+        session.set_parsed_context(parsed_context)
+
+        result = await self._security_agent.analyze(parsed_context)
+        session.record_agent_result(result.to_agent_review_result())
+
+        comment_body, _ = await self._commenter.post_review(
+            repo_full_name=job.repo_full_name,
+            pr_number=job.pr_number,
+            head_sha=job.head_sha,
+            result=result,
+            budget_report=parsed_context.budget_report,
+        )
+        session.comment_body = comment_body
+        return result
+
+    async def _process_multi_agent(
+        self,
+        job: ReviewJob,
+        session: SessionMemory,
+    ) -> MultiAgentReviewResult:
+        """Iteration 2 concurrent single-round multi-agent team pipeline."""
+        shared_context_budget, reserved_overhead = self._compute_multi_agent_diff_budget(
+            rounds_multiplier=1
+        )
+        parsed_context = normalize_and_budget_pr_files(
+            repo_full_name=job.repo_full_name,
+            pr_number=job.pr_number,
+            head_sha=job.head_sha,
+            raw_files=session.raw_files,
+            file_contents=session.file_contents,
+            token_budget=shared_context_budget,
+            reserved_overhead_tokens=reserved_overhead,
+        )
+        parsed_context.budget_report.budget_limit = self._settings.token_budget
+        session.set_parsed_context(parsed_context)
+
+        agents = self.active_agents
+        per_agent_semaphore = asyncio.Semaphore(len(agents))
+
+        async def _run_agent(agent: BaseAgent[Any]) -> AgentReviewResult:
+            async with per_agent_semaphore:
+                per_agent_cap = (
+                    agent.estimate_overhead_tokens() + parsed_context.budget_report.used_tokens + 256
+                )
+                return await agent.analyze_as_agent_result(
+                    context=parsed_context,
+                    token_budget_override=min(per_agent_cap, self._settings.token_budget),
+                )
+
+        agent_results = await asyncio.gather(*(_run_agent(agent) for agent in agents))
+        for agent_result in agent_results:
+            session.record_agent_result(agent_result)
+
+        combined_result = session.build_multi_agent_result(
+            model_used=self._settings.llm_model,
+            deterministic_seed=self._settings.llm_seed,
+        )
+
+        fulfillment = await self._commenter.post_multi_agent_review(
+            repo_full_name=job.repo_full_name,
+            pr_number=job.pr_number,
+            head_sha=job.head_sha,
+            result=combined_result,
+            parsed_context=parsed_context,
+            budget_report=parsed_context.budget_report,
+        )
+        session.comment_body = fulfillment.summary_body
+        session.inline_comments_posted = fulfillment.inline_comments_posted
+        return combined_result
+
+    async def _process_consensus_debate(
+        self,
+        job: ReviewJob,
+        session: SessionMemory,
+        started_at: float,
+    ) -> ConsensusReviewResult:
+        """Iteration 3 pipeline: Debate -> Clustering -> Weighted Voting -> MetaAgent -> Routing -> Audit."""
+        assert self._debate_engine is not None
+        assert self._consensus_engine is not None
+
+        shared_context_budget, reserved_overhead = self._compute_multi_agent_diff_budget(
+            rounds_multiplier=self._debate_engine.max_rounds
+        )
+        parsed_context = normalize_and_budget_pr_files(
+            repo_full_name=job.repo_full_name,
+            pr_number=job.pr_number,
+            head_sha=job.head_sha,
+            raw_files=session.raw_files,
+            file_contents=session.file_contents,
+            token_budget=shared_context_budget,
+            reserved_overhead_tokens=reserved_overhead,
+        )
+        parsed_context.budget_report.budget_limit = self._settings.token_budget
+        session.set_parsed_context(parsed_context)
+
+        agent_results_map, transcript = await self._debate_engine.run_debate(
+            agents=self.active_agents,
+            context=parsed_context,
+        )
+        for res in agent_results_map.values():
+            session.record_agent_result(res)
+        session.debate_transcript = transcript
+
+        remaining_tokens = max(0, self._settings.token_budget - transcript.total_tokens_estimated)
+        outcome = await self._consensus_engine.evaluate(
+            claims=transcript.final_claims,
+            responses=transcript.all_responses,
+            remaining_token_budget=remaining_tokens,
+        )
+        session.consensus_outcome = outcome
+
+        latency_seconds = time.monotonic() - started_at
+        provisional_audit = build_consensus_audit_record(
+            job_id=job.job_id,
+            repo_full_name=job.repo_full_name,
+            pr_number=job.pr_number,
+            head_sha=job.head_sha,
+            pr_title=job.pr_title,
+            latency_seconds=latency_seconds,
+            token_budget_limit=self._settings.token_budget,
+            transcript=transcript,
+            outcome=outcome,
+        )
+
+        fulfillment = await self._commenter.post_consensus_review(
+            repo_full_name=job.repo_full_name,
+            pr_number=job.pr_number,
+            head_sha=job.head_sha,
+            outcome=outcome,
+            audit=provisional_audit,
+            model_used=self._settings.llm_model,
+            deterministic_seed=self._settings.llm_seed,
+            parsed_context=parsed_context,
+            budget_report=parsed_context.budget_report,
+        )
+        session.comment_body = fulfillment.summary_body
+        session.inline_comments_posted = fulfillment.inline_comments_posted
+
+        final_audit = provisional_audit.model_copy(
+            update={
+                "latency_seconds": round(time.monotonic() - started_at, 3),
+                "inline_comments_posted": fulfillment.inline_comments_posted,
+                "used_inline_fallback": fulfillment.used_fallback,
+            }
+        )
+        if self._audit_store is not None:
+            self._audit_store.record_audit(final_audit)
+
+        base_snapshot = session.build_multi_agent_result(
+            model_used=self._settings.llm_model,
+            deterministic_seed=self._settings.llm_seed,
+        )
+        return ConsensusReviewResult(
+            summary=base_snapshot.summary,
+            agent_results=base_snapshot.agent_results,
+            findings=[dec.finding.model_copy(deep=True) for dec in outcome.auto_post_findings + outcome.human_review_findings],
+            model_used=base_snapshot.model_used,
+            deterministic_seed=base_snapshot.deterministic_seed,
+            total_tokens_estimated=final_audit.total_tokens_used,
+            truncated=base_snapshot.truncated,
+            debate_transcript=transcript.model_copy(deep=True),
+            consensus_outcome=outcome.model_copy(deep=True),
+            audit_record=final_audit.model_copy(deep=True),
+        )
+
     async def _fetch_python_sources(
         self,
         job: ReviewJob,
-        session: EphemeralReviewSession,
+        session: SessionMemory,
     ) -> None:
         """Fetch changed Python files at head_sha via `contents:read` for AST line enrichment."""
         for entry in session.raw_files:

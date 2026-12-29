@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from functools import lru_cache
+from typing import Literal
 
 from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -26,10 +27,14 @@ class MACQASSettings(BaseSettings):
     environment: str = Field(default="development", description="Runtime environment.")
     log_level: str = Field(default="INFO", description="Logging verbosity level.")
 
-    # Commercial AI API & Deterministic Inference
+    # Commercial AI API & Deterministic Inference (Cloud OpenAI-compatible or local Ollama)
+    llm_provider: Literal["openai_compatible", "ollama"] = Field(
+        default="openai_compatible",
+        description="LLM transport protocol: 'openai_compatible' (cloud or Ollama /v1) or native 'ollama' (/api/chat).",
+    )
     llm_api_base_url: str = Field(
         default="https://api.openai.com/v1",
-        description="Base URL for OpenAI-compatible commercial AI API.",
+        description="Base URL for OpenAI-compatible commercial AI API or local Ollama endpoint.",
     )
     llm_api_key: SecretStr = Field(
         default=SecretStr(""),
@@ -121,6 +126,46 @@ class MACQASSettings(BaseSettings):
     enable_background_worker: bool = Field(
         default=False,
         description="Start the background Redis worker inside the FastAPI lifespan.",
+    )
+
+    # Iteration 3: Debate, Consensus & Dashboard Settings
+    enable_consensus_debate: bool = Field(
+        default=True,
+        description="Enable multi-round cross-examination debate and consensus routing.",
+    )
+    consensus_threshold: float = Field(
+        default=0.7,
+        ge=0.0,
+        le=1.0,
+        description="Weighted voting acceptance threshold.",
+    )
+    similarity_threshold: float = Field(
+        default=0.8,
+        ge=0.0,
+        le=1.0,
+        description="Minimum normalized description similarity to cluster peer claims.",
+    )
+    auto_post_threshold: float = Field(
+        default=0.8,
+        ge=0.0,
+        le=1.0,
+        description="Consensus confidence threshold for auto-posting inline PR comments.",
+    )
+    human_review_threshold: float = Field(
+        default=0.5,
+        ge=0.0,
+        le=1.0,
+        description="Minimum consensus confidence to flag for human review (below is discarded).",
+    )
+    max_debate_rounds: int = Field(
+        default=3,
+        ge=1,
+        le=3,
+        description="Hard upper limit on multi-agent debate rounds (max 3 to protect CR_07).",
+    )
+    github_oauth_client_id: str = Field(
+        default="macqas-dev-oauth-client",
+        description="GitHub OAuth App client ID for Dashboard Project Lead login stub.",
     )
 
     @field_validator("llm_do_sample")
