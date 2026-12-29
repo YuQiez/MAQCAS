@@ -253,7 +253,10 @@ def format_multi_agent_summary_comment(
     return "\n".join(lines).rstrip()
 
 
-def format_consensus_inline_comment(decision: ConsensusFinding) -> str:
+def format_consensus_inline_comment(
+    decision: ConsensusFinding,
+    audit_url: str | None = None,
+) -> str:
     """Format a consensus-approved finding (>= 0.8) for inline GitHub PR commenting."""
     finding = decision.finding
     role_label = finding.agent_role.value.replace("_", " ").upper()
@@ -280,12 +283,15 @@ def format_consensus_inline_comment(decision: ConsensusFinding) -> str:
         )
     if finding.remediation:
         lines.append(f"- **Remediation:** {finding.remediation}")
+    if audit_url:
+        lines.append(f"- **Audit Trail:** [View Consensus Audit]({audit_url})")
     return "\n".join(lines)
 
 
 def build_consensus_inline_comments(
     decisions: list[ConsensusFinding],
     parsed_context: ParsedPRContext | None,
+    audit_url: str | None = None,
 ) -> tuple[list[dict[str, Any]], list[ConsensusFinding]]:
     """Map auto-postable consensus decisions (>= 0.8) onto valid right-side diff lines."""
     if parsed_context is None:
@@ -310,7 +316,7 @@ def build_consensus_inline_comments(
             "path": finding.file_path.lstrip("./"),
             "side": "RIGHT",
             "line": resolved_end,
-            "body": format_consensus_inline_comment(decision),
+            "body": format_consensus_inline_comment(decision, audit_url=audit_url),
         }
         if resolved_start < resolved_end:
             payload["start_line"] = resolved_start
@@ -327,8 +333,9 @@ def format_consensus_summary_comment(
     deterministic_seed: int = 42,
     budget_report: TokenBudgetReport | None = None,
     inline_fallback_notice: bool = False,
+    audit_url: str | None = None,
 ) -> str:
-    """Render a consensus-backed GitHub PR summary with verdict, confidence, and rationale."""
+    """Render a consensus-backed GitHub PR summary with verdict, confidence, rationale, and audit link."""
     short_sha = audit.head_sha[:7]
     lines: list[str] = [
         "## MACQAS Consensus Code Review",
@@ -342,6 +349,10 @@ def format_consensus_summary_comment(
         f"**Tokens:** `{audit.total_tokens_used:,} / {audit.token_budget_limit:,}`",
         "",
     ]
+
+    if audit_url:
+        lines.append(f"**Consensus Audit Trail:** [Inspect full debate & voting log]({audit_url})")
+        lines.append("")
 
     if audit.convergence_reason:
         lines.append(f"**Debate Convergence:** {audit.convergence_reason}")

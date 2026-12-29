@@ -1,15 +1,27 @@
-"""Consensus, clustering, weighted voting, and routing configuration."""
+"""Consensus, clustering, weighted voting, persona, and routing configuration."""
 
 from __future__ import annotations
 
 from pydantic import BaseModel, Field, model_validator
 
+from src.agents.clean_code_agent import CLEAN_CODE_AGENT_SYSTEM_PROMPT
+from src.agents.performance_agent import PERFORMANCE_AGENT_SYSTEM_PROMPT
 from src.agents.schemas import AgentRole
+from src.agents.security_agent import SECURITY_AGENT_SYSTEM_PROMPT
 from src.config.settings import MACQASSettings
 
 
+def default_agent_personas() -> dict[AgentRole, str]:
+    """Return static default system persona prompts adapted for each specialized agent."""
+    return {
+        AgentRole.SECURITY: SECURITY_AGENT_SYSTEM_PROMPT,
+        AgentRole.PERFORMANCE: PERFORMANCE_AGENT_SYSTEM_PROMPT,
+        AgentRole.CLEAN_CODE: CLEAN_CODE_AGENT_SYSTEM_PROMPT,
+    }
+
+
 class ConsensusConfig(BaseModel):
-    """Runtime-configurable consensus and debate thresholds (without secrets)."""
+    """Runtime-configurable consensus, persona, and debate thresholds (no secrets — CR_06)."""
 
     consensus_threshold: float = Field(
         default=0.7,
@@ -67,6 +79,10 @@ class ConsensusConfig(BaseModel):
         },
         description="Base voting weight per specialized agent role.",
     )
+    agent_personas: dict[AgentRole, str] = Field(
+        default_factory=default_agent_personas,
+        description="Editable static system prompt personas per specialized agent.",
+    )
 
     @model_validator(mode="after")
     def _validate_thresholds(self) -> ConsensusConfig:
@@ -77,6 +93,11 @@ class ConsensusConfig(BaseModel):
         for role, weight in self.agent_weights.items():
             if weight <= 0.0:
                 raise ValueError(f"Agent weight for {role.value} must be positive.")
+        for role, prompt in self.agent_personas.items():
+            if not prompt or len(prompt.strip()) < 10:
+                raise ValueError(
+                    f"Agent persona prompt for {role.value} must be at least 10 characters."
+                )
         return self
 
     @classmethod

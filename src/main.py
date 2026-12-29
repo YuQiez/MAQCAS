@@ -120,8 +120,8 @@ def create_app(
 
     application = FastAPI(
         title=resolved_settings.app_name,
-        version="0.3.0",
-        description="Multi-Agent Code Quality Assurance System (Iteration 3 - Dashboard & Consensus)",
+        version="1.0.0",
+        description="MACQAS: Multi-Agent Code Quality Assurance System — Core Review & Consensus Microservice",
         lifespan=lifespan,
     )
 
