@@ -11,14 +11,14 @@ use Illuminate\Support\Facades\Http;
  * internal REST API (/api/v1/*) via Bearer token authentication.
  *
  * Privacy boundary (CR_06 / CR_09):
- * - Never sends or persists raw PR source code, unified diffs, or raw LLM/GitHub secrets.
+ * - Never sends or persists raw PR source code, unified diffs, or raw LLM secrets.
  */
 class MacqasClient
 {
     public function __construct(
         private readonly string $baseUrl,
         private readonly string $bearerToken,
-        private readonly int $timeoutSeconds = 15,
+        private readonly int $timeoutSeconds = 30,
     ) {}
 
     private function http(): PendingRequest
@@ -31,15 +31,99 @@ class MacqasClient
     }
 
     /**
-     * GET /api/v1/dashboard/hub
+     * GET /api/v1/dashboard/hub (?repo=owner/repo)
      *
      * @return array<string, mixed>
      * @throws RequestException
      */
-    public function getDashboardHub(): array
+    public function getDashboardHub(?string $repo = null): array
+    {
+        $query = $repo ? ['repo' => $repo] : [];
+
+        return $this->http()
+            ->get('/api/v1/dashboard/hub', $query)
+            ->throw()
+            ->json();
+    }
+
+    /**
+     * GET /api/v1/repos
+     *
+     * @return array<int, array<string, mixed>>
+     * @throws RequestException
+     */
+    public function listRepositories(): array
+    {
+        $repos = $this->http()
+            ->get('/api/v1/repos')
+            ->throw()
+            ->json();
+
+        return is_array($repos) ? $repos : [];
+    }
+
+    /**
+     * GET /api/v1/repos/{owner}/{repo}
+     *
+     * @return array<string, mixed>
+     * @throws RequestException
+     */
+    public function getRepository(string $owner, string $repo): array
     {
         return $this->http()
-            ->get('/api/v1/dashboard/hub')
+            ->get('/api/v1/repos/'.urlencode($owner).'/'.urlencode($repo))
+            ->throw()
+            ->json();
+    }
+
+    /**
+     * POST /api/v1/repos/initialize
+     *
+     * @return array<string, mixed>
+     * @throws RequestException
+     */
+    public function initializeRepository(
+        string $repoFullName,
+        string $defaultBranch = 'main',
+        ?string $githubAccessToken = null,
+    ): array {
+        $payload = [
+            'repo_full_name' => $repoFullName,
+            'default_branch' => $defaultBranch,
+        ];
+        if ($githubAccessToken !== null && trim($githubAccessToken) !== '') {
+            $payload['github_access_token'] = $githubAccessToken;
+        }
+
+        return $this->http()
+            ->post('/api/v1/repos/initialize', $payload)
+            ->throw()
+            ->json();
+    }
+
+    /**
+     * POST /api/v1/repos/{owner}/{repo}/prs/{prNumber}/review
+     *
+     * @return array<string, mixed>
+     * @throws RequestException
+     */
+    public function triggerPullRequestReview(
+        string $owner,
+        string $repo,
+        int $prNumber,
+        ?string $githubAccessToken = null,
+    ): array {
+        $payload = [];
+        if ($githubAccessToken !== null && trim($githubAccessToken) !== '') {
+            $payload['github_access_token'] = $githubAccessToken;
+        }
+
+        return $this->http()
+            ->timeout(max($this->timeoutSeconds, 180))
+            ->post(
+                '/api/v1/repos/'.urlencode($owner).'/'.urlencode($repo).'/prs/'.$prNumber.'/review',
+                $payload,
+            )
             ->throw()
             ->json();
     }
@@ -59,15 +143,63 @@ class MacqasClient
     }
 
     /**
-     * GET /api/v1/observability
+     * POST /api/v1/reviews/{reviewId}/findings/{findingId}/post
      *
      * @return array<string, mixed>
      * @throws RequestException
      */
-    public function getObservability(): array
-    {
+    public function approveAndPostFinding(
+        string $reviewId,
+        string $findingId,
+        ?string $githubAccessToken = null,
+        string $note = '',
+    ): array {
+        $payload = ['note' => $note];
+        if ($githubAccessToken !== null && trim($githubAccessToken) !== '') {
+            $payload['github_access_token'] = $githubAccessToken;
+        }
+
         return $this->http()
-            ->get('/api/v1/observability')
+            ->post(
+                '/api/v1/reviews/'.urlencode($reviewId).'/findings/'.urlencode($findingId).'/post',
+                $payload,
+            )
+            ->throw()
+            ->json();
+    }
+
+    /**
+     * POST /api/v1/reviews/{reviewId}/findings/{findingId}/dismiss
+     *
+     * @return array<string, mixed>
+     * @throws RequestException
+     */
+    public function dismissFinding(
+        string $reviewId,
+        string $findingId,
+        string $reason = 'Dismissed by human reviewer.',
+    ): array {
+        return $this->http()
+            ->post(
+                '/api/v1/reviews/'.urlencode($reviewId).'/findings/'.urlencode($findingId).'/dismiss',
+                ['reason' => $reason],
+            )
+            ->throw()
+            ->json();
+    }
+
+    /**
+     * GET /api/v1/observability (?repo=owner/repo)
+     *
+     * @return array<string, mixed>
+     * @throws RequestException
+     */
+    public function getObservability(?string $repo = null): array
+    {
+        $query = $repo ? ['repo' => $repo] : [];
+
+        return $this->http()
+            ->get('/api/v1/observability', $query)
             ->throw()
             ->json();
     }

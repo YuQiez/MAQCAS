@@ -8,7 +8,7 @@ use Tests\TestCase;
 
 class MacqasDashboardTest extends TestCase
 {
-    public function test_login_screen_renders_github_oauth_stub_and_disclaimer(): void
+    public function test_login_screen_renders_github_oauth_and_disclaimer(): void
     {
         $response = $this->get('/login');
 
@@ -21,178 +21,337 @@ class MacqasDashboardTest extends TestCase
     public function test_unauthenticated_users_redirect_to_login(): void
     {
         $this->get('/')->assertRedirect('/login');
+        $this->get('/repositories')->assertRedirect('/login');
+        $this->get('/repositories/acme/payments-api')->assertRedirect('/login');
         $this->get('/observability')->assertRedirect('/login');
         $this->get('/config/consensus')->assertRedirect('/login');
     }
 
-    public function test_developer_role_can_view_hub_and_audit_but_is_forbidden_from_lead_screens(): void
+    public function test_real_github_oauth_callback_exchanges_token_and_redirects_to_repositories(): void
+    {
+        config([
+            'macqas.github_client_id' => 'Ov23liRealClientId',
+            'macqas.github_client_secret' => 'real-oauth-client-secret',
+            'macqas.github_redirect_uri' => 'http://127.0.0.1:8001/auth/github/callback',
+        ]);
+
+        Http::fake([
+            'https://github.com/login/oauth/access_token' => Http::response([
+                'access_token' => 'gho_secret_oauth_token_12345',
+                'token_type' => 'bearer',
+                'scope' => 'read:user,repo',
+            ]),
+            'https://api.github.com/user' => Http::response([
+                'login' => 'alice-lead',
+                'avatar_url' => 'https://avatars.githubusercontent.com/u/1?v=4',
+            ]),
+        ]);
+
+        $redirect = $this->get('/auth/github?role=project_lead');
+        $redirect->assertStatus(302);
+        $location = (string) $redirect->headers->get('Location');
+        $this->assertStringContainsString('https://github.com/login/oauth/authorize', $location);
+        $this->assertStringContainsString('scope=read%3Auser+repo', $location);
+
+        parse_str((string) parse_url($location, PHP_URL_QUERY), $params);
+        $callback = $this->get('/auth/github/callback?code=gh-auth-code-99&state='.$params['state']);
+
+        $callback->assertRedirect('/repositories');
+        $callback->assertSessionHas('github_access_token', 'gho_secret_oauth_token_12345');
+        $callback->assertSessionHas('macqas_user.username', 'alice-lead');
+        $callback->assertSessionHas('macqas_user.role', 'project_lead');
+    }
+
+    public function test_repository_picker_lists_github_repos_and_initializes_repo(): void
     {
         Http::fake([
-            'http://macqas-api.test/api/v1/dashboard/hub' => Http::response([
-                'webhook_listener' => ['status' => 'online', 'events_received' => 4, 'last_event_at' => '2026-12-29T10:00:00Z'],
-                'concurrency' => ['active' => 3, 'max' => 50],
-                'latency' => [
-                    'median_seconds' => 19.5,
-                    'median_sla_seconds' => 120.0,
-                    'median_within_sla' => true,
-                    'p95_seconds' => 44.0,
-                    'p95_sla_seconds' => 300.0,
-                    'p95_within_sla' => true,
-                ],
-                'prs_analyzed_today' => 7,
-                'total_reviews' => 12,
-                'webhook_feed' => [],
-                'recent_prs' => [
-                    [
-                        'review_id' => 'audit-1',
-                        'repo_full_name' => 'acme/payments-api',
-                        'pr_number' => 42,
-                        'pr_title' => 'Refactor query',
-                        'head_sha' => 'abcdef1234567',
-                        'debate_rounds_executed' => 2,
-                        'auto_posted_count' => 1,
-                        'human_review_count' => 0,
-                        'discarded_count' => 0,
-                        'total_tokens_used' => 11200,
-                        'latency_seconds' => 19.5,
-                    ],
+            'http://macqas-api.test/api/v1/repos' => Http::response([
+                [
+                    'repo_full_name' => 'acme/payments-api',
+                    'default_branch' => 'main',
+                    'total_python_files' => 14,
+                    'dependencies' => ['fastapi', 'pydantic'],
+                    'status' => 'initialized',
+                    'webhook_ready' => true,
                 ],
             ]),
-            'http://macqas-api.test/api/v1/reviews/audit-1/audit' => Http::response([
-                'audit_id' => 'audit-1',
+            'https://api.github.com/user/repos*' => Http::response([
+                [
+                    'full_name' => 'acme/payments-api',
+                    'default_branch' => 'main',
+                    'private' => true,
+                    'language' => 'Python',
+                    'description' => 'Core payments API',
+                    'html_url' => 'https://github.com/acme/payments-api',
+                ],
+                [
+                    'full_name' => 'acme/risk-engine',
+                    'default_branch' => 'main',
+                    'private' => false,
+                    'language' => 'Python',
+                    'description' => 'Fraud scoring service',
+                    'html_url' => 'https://github.com/acme/risk-engine',
+                ],
+            ]),
+            'http://macqas-api.test/api/v1/repos/initialize' => Http::response([
+                'repo_full_name' => 'acme/risk-engine',
+                'default_branch' => 'main',
+                'total_python_files' => 8,
+                'dependencies' => ['httpx'],
+                'status' => 'initialized',
+                'webhook_ready' => true,
+            ]),
+        ]);
+
+        $session = [
+            'macqas_user' => ['username' => 'alice-lead', 'role' => 'project_lead'],
+            'github_access_token' => 'gho_live_token_999',
+        ];
+
+        $page = $this->withSession($session)->get('/repositories');
+        $page->assertStatus(200);
+        $page->assertSee('acme/payments-api');
+        $page->assertSee('Initialized');
+        $page->assertSee('acme/risk-engine');
+        $page->assertSee('Not Initialized');
+        // Never leak OAuth token into rendered HTML
+        $page->assertDontSee('gho_live_token_999');
+
+        $init = $this->withSession($session)->post('/repositories/initialize', [
+            'repo_full_name' => 'acme/risk-engine',
+            'default_branch' => 'main',
+        ]);
+        $init->assertRedirect('/repositories/acme/risk-engine');
+
+        Http::assertSent(fn (Request $req) => $req->url() === 'http://macqas-api.test/api/v1/repos/initialize'
+            && $req->hasHeader('Authorization', 'Bearer test-internal-bearer-token')
+            && $req['repo_full_name'] === 'acme/risk-engine');
+    }
+
+    public function test_per_repo_dashboard_displays_prs_consensus_panel_and_executes_pr_actions(): void
+    {
+        Http::fake([
+            'http://macqas-api.test/api/v1/repos/acme/payments-api' => Http::response([
+                'repo_full_name' => 'acme/payments-api',
+                'default_branch' => 'main',
+                'total_python_files' => 14,
+                'top_level_packages' => ['app', 'tests'],
+                'dependencies' => ['fastapi', 'redis'],
+                'python_requires' => '>=3.11',
+                'status' => 'initialized',
+                'webhook_ready' => true,
+            ]),
+            'http://macqas-api.test/api/v1/dashboard/hub*' => Http::response([
+                'concurrency' => ['active' => 2, 'max' => 50],
+                'latency' => ['median_seconds' => 14.0, 'median_within_sla' => true],
+                'prs_analyzed_today' => 1,
+                'total_reviews' => 1,
+                'recent_prs' => [
+                    ['review_id' => 'audit-42', 'pr_number' => 42],
+                ],
+            ]),
+            'http://macqas-api.test/api/v1/observability*' => Http::response([
+                'avg_tokens_used' => 11500.0,
+                'token_budget_limit' => 100000,
+                'token_utilization_pct' => 11.5,
+            ]),
+            'http://macqas-api.test/api/v1/reviews/audit-42/audit' => Http::response([
+                'audit_id' => 'audit-42',
                 'repo_full_name' => 'acme/payments-api',
                 'pr_number' => 42,
-                'pr_title' => 'Refactor query',
+                'pr_title' => 'Refactor SQL lookup',
                 'head_sha' => 'abcdef1234567',
-                'latency_seconds' => 19.5,
-                'total_tokens_used' => 11200,
                 'debate_rounds_executed' => 2,
                 'convergence_reason' => 'Converged at Round 2.',
+                'total_tokens_used' => 11500,
                 'auto_posted_count' => 1,
-                'human_review_count' => 0,
-                'discarded_count' => 0,
+                'human_review_count' => 1,
+                'meta_arbitrations_triggered' => 1,
                 'final_routing_outcome' => 'auto_posted',
-                'debate_transcript' => [],
+                'debate_transcript' => [
+                    [
+                        'round_number' => 1,
+                        'new_claims_count' => 2,
+                        'corroborations_count' => 0,
+                        'rebuttals_count' => 0,
+                        'max_confidence_shift' => 0.0,
+                        'responses' => [],
+                    ],
+                ],
                 'decisions' => [
                     [
+                        'finding_id' => 'cluster-1',
                         'cluster_id' => 'cluster-1',
                         'file_path' => 'app/repo.py',
                         'line_start' => 6,
                         'line_end' => 7,
-                        'severity' => 'high',
+                        'severity' => 'critical',
                         'claim' => 'SQL Injection via f-string',
                         'final_verdict' => 'accept',
                         'consensus_confidence' => 0.91,
+                        'weighted_score' => 0.55,
                         'routing' => 'auto_post_inline',
-                        'rationale' => 'Accepted via weighted vote.',
+                        'rationale' => 'Meta-Agent confirmed injection risk.',
+                        'human_action_status' => 'pending',
+                        'votes' => [],
                         'arbitration' => [
                             'verdict' => 'accept',
                             'final_confidence' => 0.91,
-                            'rationale' => 'Meta-Agent confirmed injection risk.',
+                            'rationale' => 'Verified unsanitized user parameter.',
                         ],
+                    ],
+                    [
+                        'finding_id' => 'cluster-2',
+                        'cluster_id' => 'cluster-2',
+                        'file_path' => 'app/repo.py',
+                        'line_start' => 7,
+                        'line_end' => 7,
+                        'severity' => 'medium',
+                        'claim' => 'Unbounded fetchall()',
+                        'final_verdict' => 'accept',
+                        'consensus_confidence' => 0.65,
+                        'weighted_score' => 0.80,
+                        'routing' => 'human_review',
+                        'rationale' => 'Flagged for human verification.',
+                        'human_action_status' => 'pending',
+                        'votes' => [],
+                        'arbitration' => null,
                     ],
                 ],
             ]),
+            'https://api.github.com/repos/acme/payments-api/pulls?*' => Http::response([
+                [
+                    'number' => 42,
+                    'title' => 'Refactor SQL lookup',
+                    'state' => 'open',
+                    'merged_at' => null,
+                    'html_url' => 'https://github.com/acme/payments-api/pull/42',
+                    'user' => ['login' => 'bob-dev'],
+                    'head' => ['sha' => 'abcdef1234567'],
+                ],
+            ]),
+            'http://macqas-api.test/api/v1/repos/acme/payments-api/prs/42/review' => Http::response([
+                'audit_id' => 'audit-42-rerun',
+                'debate_rounds_executed' => 2,
+                'auto_posted_count' => 1,
+                'human_review_count' => 1,
+            ]),
+            'https://api.github.com/repos/acme/payments-api/issues/42/comments' => Http::response(['id' => 101], 201),
+            'https://api.github.com/repos/acme/payments-api/pulls/42/reviews' => Http::response(['id' => 202], 200),
+            'https://api.github.com/repos/acme/payments-api/pulls/42/merge' => Http::response(['merged' => true], 200),
+            'https://api.github.com/repos/acme/payments-api/pulls/42' => Http::response(['state' => 'closed'], 200),
+            'http://macqas-api.test/api/v1/reviews/audit-42/findings/cluster-2/post' => Http::response(['status' => 'approved_posted']),
+            'http://macqas-api.test/api/v1/reviews/audit-42/findings/cluster-2/dismiss' => Http::response(['status' => 'dismissed']),
         ]);
 
-        $session = ['macqas_user' => ['username' => 'dev-reviewer', 'role' => 'developer']];
+        $session = [
+            'macqas_user' => ['username' => 'alice-lead', 'role' => 'project_lead'],
+            'github_access_token' => 'gho_live_token_999',
+        ];
 
-        $hub = $this->withSession($session)->get('/');
-        $hub->assertStatus(200);
-        $hub->assertSee('acme/payments-api#42');
-        $hub->assertSee('3 / 50');
+        // 1. Per-repo dashboard displays PRs + consensus panel + Approve & Post / Dismiss buttons
+        $show = $this->withSession($session)->get('/repositories/acme/payments-api');
+        $show->assertStatus(200);
+        $show->assertSee('Refactor SQL lookup');
+        $show->assertSee('Meta-Agent Arbitration:');
+        $show->assertSee('Approve &amp; Post to GitHub', false);
+        $show->assertSee('Dismiss');
+        $show->assertDontSee('gho_live_token_999');
 
-        $audit = $this->withSession($session)->get('/reviews/audit-1/audit');
-        $audit->assertStatus(200);
-        $audit->assertSee('Meta-Agent Arbitration Panel');
-        $audit->assertSee('Meta-Agent: ACCEPT');
+        // 2. Run/Re-run AI Review
+        $this->withSession($session)
+            ->post('/repositories/acme/payments-api/prs/42/review')
+            ->assertRedirect('/repositories/acme/payments-api')
+            ->assertSessionHas('status');
 
-        // Developers cannot access Project Lead screens
-        $this->withSession($session)->get('/observability')->assertStatus(403);
-        $this->withSession($session)->get('/config/consensus')->assertStatus(403);
+        // 3. Post Custom Comment
+        $this->withSession($session)
+            ->post('/repositories/acme/payments-api/prs/42/comments', ['body' => 'Please parameterize query.'])
+            ->assertRedirect('/repositories/acme/payments-api')
+            ->assertSessionHas('status');
 
-        Http::assertSent(fn (Request $req) => $req->hasHeader('Authorization', 'Bearer test-internal-bearer-token'));
+        // 4. Submit Review (APPROVE / REQUEST_CHANGES)
+        $this->withSession($session)
+            ->post('/repositories/acme/payments-api/prs/42/github-review', [
+                'event' => 'REQUEST_CHANGES',
+                'body' => 'Address SQL injection before merge.',
+            ])
+            ->assertRedirect('/repositories/acme/payments-api')
+            ->assertSessionHas('status');
+
+        // 5. Merge PR blocked when Critical finding exists without explicit override
+        $this->withSession($session)
+            ->post('/repositories/acme/payments-api/prs/42/merge', [
+                'merge_method' => 'squash',
+                'confirm_merge' => '1',
+                'has_critical_findings' => '1',
+            ])
+            ->assertRedirect('/repositories/acme/payments-api')
+            ->assertSessionHasErrors('pr_action');
+
+        // 6. Merge PR succeeds with explicit Critical override confirmation
+        $this->withSession($session)
+            ->post('/repositories/acme/payments-api/prs/42/merge', [
+                'merge_method' => 'squash',
+                'confirm_merge' => '1',
+                'has_critical_findings' => '1',
+                'confirm_critical_override' => '1',
+            ])
+            ->assertRedirect('/repositories/acme/payments-api')
+            ->assertSessionHas('status');
+
+        // 7. Close / Reopen PR
+        $this->withSession($session)
+            ->post('/repositories/acme/payments-api/prs/42/state', ['state' => 'closed'])
+            ->assertRedirect('/repositories/acme/payments-api')
+            ->assertSessionHas('status');
+
+        // 8. Approve & Post / Dismiss human-review findings
+        $this->withSession($session)
+            ->post('/reviews/audit-42/findings/cluster-2/post')
+            ->assertSessionHas('status');
+        $this->withSession($session)
+            ->post('/reviews/audit-42/findings/cluster-2/dismiss')
+            ->assertSessionHas('status');
     }
 
-    public function test_project_lead_can_access_observability_and_update_consensus_config(): void
+    public function test_github_permission_403_and_merge_conflict_409_errors_render_graceful_flash_alerts(): void
     {
         Http::fake([
-            'http://macqas-api.test/api/v1/observability' => Http::response([
-                'total_reviews' => 5,
-                'prs_analyzed_today' => 5,
-                'median_latency_seconds' => 22.0,
-                'latency_sla_seconds' => 120.0,
-                'latency_within_sla' => true,
-                'p95_latency_seconds' => 60.0,
-                'p95_latency_sla_seconds' => 300.0,
-                'p95_latency_within_sla' => true,
-                'avg_tokens_used' => 14500.0,
-                'max_tokens_used' => 28000,
-                'token_budget_limit' => 100000,
-                'token_utilization_pct' => 14.5,
-                'active_concurrent_reviews' => 2,
-                'max_concurrent_reviews' => 50,
-                'agent_agreement_matrix' => [
-                    'security' => ['security' => 1.0, 'performance' => 0.8, 'clean_code' => 0.75],
-                    'performance' => ['security' => 0.8, 'performance' => 1.0, 'clean_code' => 0.85],
-                    'clean_code' => ['security' => 0.75, 'performance' => 0.85, 'clean_code' => 1.0],
-                ],
-                'cohens_kappa' => 0.72,
-                'cohens_kappa_target' => 0.6,
-            ]),
-            'http://macqas-api.test/api/v1/config/consensus' => Http::response([
-                'consensus_threshold' => 0.7,
-                'similarity_threshold' => 0.8,
-                'auto_post_threshold' => 0.8,
-                'human_review_threshold' => 0.5,
-                'max_debate_rounds' => 3,
-                'agent_weights' => ['security' => 1.2, 'performance' => 1.0, 'clean_code' => 1.0],
-                'agent_personas' => [
-                    'security' => 'Security persona prompt grounded in OWASP Top 10.',
-                    'performance' => 'Performance persona prompt grounded in complexity.',
-                    'clean_code' => 'Clean Code persona prompt grounded in PEP 8.',
-                ],
-                'llm_provider' => 'openai_compatible',
-                'llm_model' => 'gpt-4o-mini',
-                'llm_temperature' => 0.0,
-                'llm_do_sample' => false,
-                'llm_seed' => 42,
-                'token_budget' => 100000,
-                'max_concurrent_reviews' => 50,
-                'llm_api_key_configured' => true,
-                'github_token_configured' => true,
-                'github_webhook_secret_configured' => true,
-            ]),
+            'https://api.github.com/repos/acme/payments-api/issues/42/comments' => Http::response(
+                ['message' => 'Resource not accessible by integration'],
+                403,
+            ),
+            'https://api.github.com/repos/acme/payments-api/pulls/42/merge' => Http::response(
+                ['message' => 'Pull Request is not mergeable'],
+                409,
+            ),
         ]);
 
-        $leadSession = ['macqas_user' => ['username' => 'project-lead', 'role' => 'project_lead']];
+        $session = [
+            'macqas_user' => ['username' => 'bob-dev', 'role' => 'developer'],
+            'github_access_token' => 'gho_limited_token',
+        ];
 
-        $obs = $this->withSession($leadSession)->get('/observability');
-        $obs->assertStatus(200);
-        $obs->assertSee('Agent Agreement Matrix');
-        $obs->assertSee('0.720');
+        $this->withSession($session)
+            ->post('/repositories/acme/payments-api/prs/42/comments', ['body' => 'Hello'])
+            ->assertRedirect('/repositories/acme/payments-api')
+            ->assertSessionHasErrors('pr_action');
 
-        $cfg = $this->withSession($leadSession)->get('/config/consensus');
-        $cfg->assertStatus(200);
-        $cfg->assertSee('Temperature = 0.0');
-        $cfg->assertDontSee('name="llm_api_key"', false);
-        $cfg->assertDontSee('name="github_token"', false);
+        $this->withSession($session)
+            ->post('/repositories/acme/payments-api/prs/42/merge', [
+                'merge_method' => 'merge',
+                'confirm_merge' => '1',
+            ])
+            ->assertRedirect('/repositories/acme/payments-api')
+            ->assertSessionHasErrors('pr_action');
+    }
 
-        $update = $this->withSession($leadSession)->put('/config/consensus', [
-            'consensus_threshold' => 0.75,
-            'similarity_threshold' => 0.85,
-            'auto_post_threshold' => 0.85,
-            'human_review_threshold' => 0.55,
-            'max_debate_rounds' => 2,
-            'llm_model' => 'qwen2.5-coder:14b',
-            'llm_provider' => 'ollama',
-            'weight_security' => 1.5,
-            'weight_performance' => 1.1,
-            'weight_clean_code' => 1.0,
-            'persona_security' => 'Updated Security Agent persona grounded in OWASP and CWE.',
-            'persona_performance' => 'Updated Performance Agent persona grounded in async I/O.',
-            'persona_clean_code' => 'Updated Clean Code Agent persona grounded in PEP 8.',
-        ]);
-        $update->assertRedirect('/config/consensus');
+    public function test_developer_role_forbidden_from_project_lead_screens(): void
+    {
+        $session = ['macqas_user' => ['username' => 'dev-reviewer', 'role' => 'developer']];
+
+        $this->withSession($session)->get('/observability')->assertStatus(403);
+        $this->withSession($session)->get('/config/consensus')->assertStatus(403);
     }
 }

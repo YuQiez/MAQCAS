@@ -23,7 +23,8 @@ from src.ingestion.queue import RedisReviewQueue, ReviewQueue
 from src.ingestion.webhook import router as webhook_router
 from src.orchestrator.debate import DebateEngine
 from src.orchestrator.runner import ReviewOrchestrator
-from src.parser.github_client import GitHubRestClient
+from src.parser.github_client import GitHubClientProtocol, GitHubRestClient
+from src.parser.repo_context import RepositoryContextStore
 
 
 def create_app(
@@ -32,10 +33,13 @@ def create_app(
     orchestrator: ReviewOrchestrator | None = None,
     audit_store: AuditStore | None = None,
     consensus_config: ConsensusConfig | None = None,
+    repo_store: RepositoryContextStore | None = None,
+    github_client: GitHubClientProtocol | None = None,
 ) -> FastAPI:
     """Create and configure the MACQAS FastAPI application."""
     resolved_settings = settings or get_settings()
     resolved_audit_store = audit_store or AuditStore()
+    resolved_repo_store = repo_store or RepositoryContextStore()
     resolved_consensus_config = consensus_config or ConsensusConfig.from_settings(resolved_settings)
 
     @asynccontextmanager
@@ -47,18 +51,29 @@ def create_app(
         )
         application.state.review_queue = active_queue
         application.state.audit_store = resolved_audit_store
+        application.state.repo_store = resolved_repo_store
         application.state.consensus_config = resolved_consensus_config
 
-        github_client: GitHubRestClient | None = None
+        owned_github_client: GitHubRestClient | None = None
         llm_client: CommercialLLMClient | None = None
         active_orchestrator = orchestrator
 
+        if github_client is not None:
+            application.state.github_client = github_client
+
         if active_orchestrator is None:
-            github_client = GitHubRestClient(
-                token=resolved_settings.github_token.get_secret_value(),
-                api_base_url=resolved_settings.github_api_base_url,
-                timeout_seconds=resolved_settings.github_timeout_seconds,
-            )
+            active_github: GitHubClientProtocol
+            if github_client is not None:
+                active_github = github_client
+            else:
+                owned_github_client = GitHubRestClient(
+                    token=resolved_settings.github_token.get_secret_value(),
+                    api_base_url=resolved_settings.github_api_base_url,
+                    timeout_seconds=resolved_settings.github_timeout_seconds,
+                )
+                active_github = owned_github_client
+                application.state.github_client = owned_github_client
+
             llm_client = CommercialLLMClient(
                 api_key=resolved_settings.llm_api_key.get_secret_value(),
                 api_base_url=resolved_settings.llm_api_base_url,
@@ -68,7 +83,7 @@ def create_app(
             security_agent = SecurityAgent(llm_client=llm_client, settings=resolved_settings)
             performance_agent = PerformanceAgent(llm_client=llm_client, settings=resolved_settings)
             clean_code_agent = CleanCodeAgent(llm_client=llm_client, settings=resolved_settings)
-            commenter = GitHubCommenter(github_client=github_client)
+            commenter = GitHubCommenter(github_client=active_github)
 
             debate_engine: DebateEngine | None = None
             consensus_engine: ConsensusEngine | None = None
@@ -86,13 +101,14 @@ def create_app(
 
             active_orchestrator = ReviewOrchestrator(
                 settings=resolved_settings,
-                github_client=github_client,
+                github_client=active_github,
                 security_agent=security_agent,
                 performance_agent=performance_agent,
                 clean_code_agent=clean_code_agent,
                 debate_engine=debate_engine,
                 consensus_engine=consensus_engine,
                 audit_store=resolved_audit_store,
+                repo_store=resolved_repo_store,
                 commenter=commenter,
             )
 
@@ -111,8 +127,8 @@ def create_app(
             if worker_task is not None:
                 stop_event.set()
                 await worker_task
-            if github_client is not None:
-                await github_client.close()
+            if owned_github_client is not None:
+                await owned_github_client.close()
             if llm_client is not None:
                 await llm_client.close()
             if owns_queue:

@@ -18,6 +18,34 @@ class GitHubClientProtocol(Protocol):
         """Retrieve changed files and unified patches for a Pull Request."""
         ...
 
+    async def get_pr_details(self, repo_full_name: str, pr_number: int) -> dict[str, Any]:
+        """Retrieve Pull Request metadata (head/base SHAs, title, state, html_url)."""
+        ...
+
+    async def get_repo_tree(self, repo_full_name: str, ref: str) -> list[dict[str, Any]]:
+        """Retrieve recursive repository file path entries via Git Trees REST API (no git clone)."""
+        ...
+
+    async def get_pr_details(self, repo_full_name: str, pr_number: int) -> dict[str, Any]:
+        """Fetch single Pull Request metadata via GitHub REST API."""
+        response = await self._client.get(f"/repos/{repo_full_name}/pulls/{pr_number}")
+        response.raise_for_status()
+        data = response.json()
+        return data if isinstance(data, dict) else {}
+
+    async def get_repo_tree(self, repo_full_name: str, ref: str) -> list[dict[str, Any]]:
+        """Fetch recursive repository file paths via Git Trees REST API (no git clone)."""
+        response = await self._client.get(
+            f"/repos/{repo_full_name}/git/trees/{ref}",
+            params={"recursive": "1"},
+        )
+        if response.status_code in (404, 409):
+            return []
+        response.raise_for_status()
+        payload = response.json()
+        tree = payload.get("tree") if isinstance(payload, dict) else None
+        return tree if isinstance(tree, list) else []
+
     async def get_file_content(
         self,
         repo_full_name: str,
@@ -96,6 +124,26 @@ class GitHubRestClient:
                 break
             page += 1
         return files
+
+    async def get_pr_details(self, repo_full_name: str, pr_number: int) -> dict[str, Any]:
+        """Fetch single Pull Request metadata via GitHub REST API."""
+        response = await self._client.get(f"/repos/{repo_full_name}/pulls/{pr_number}")
+        response.raise_for_status()
+        data = response.json()
+        return data if isinstance(data, dict) else {}
+
+    async def get_repo_tree(self, repo_full_name: str, ref: str) -> list[dict[str, Any]]:
+        """Fetch recursive repository file paths via Git Trees REST API (no git clone)."""
+        response = await self._client.get(
+            f"/repos/{repo_full_name}/git/trees/{ref}",
+            params={"recursive": "1"},
+        )
+        if response.status_code in (404, 409):
+            return []
+        response.raise_for_status()
+        payload = response.json()
+        tree = payload.get("tree") if isinstance(payload, dict) else None
+        return tree if isinstance(tree, list) else []
 
     async def get_file_content(
         self,

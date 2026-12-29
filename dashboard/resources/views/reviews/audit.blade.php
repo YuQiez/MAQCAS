@@ -67,6 +67,21 @@
                     <span class="badge {{ $decision['routing'] === 'auto_post_inline' ? 'badge-ok' : ($decision['routing'] === 'human_review' ? 'badge-warn' : 'badge-danger') }}">
                         {{ $decision['routing'] }}
                     </span>
+                    @if(($decision['human_action_status'] ?? 'pending') !== 'pending')
+                        <div style="margin-top:0.25rem"><span class="badge badge-info">{{ $decision['human_action_status'] }}</span></div>
+                    @elseif($decision['routing'] === 'human_review' && !empty($audit['audit_id']))
+                        @php($fid = $decision['finding_id'] ?: $decision['cluster_id'])
+                        <div class="flex-row" style="margin-top:0.35rem">
+                            <form method="POST" action="{{ route('reviews.findings.post', ['reviewId' => $audit['audit_id'], 'findingId' => $fid]) }}">
+                                @csrf
+                                <button type="submit" class="btn btn-ok btn-sm">Approve &amp; Post</button>
+                            </form>
+                            <form method="POST" action="{{ route('reviews.findings.dismiss', ['reviewId' => $audit['audit_id'], 'findingId' => $fid]) }}">
+                                @csrf
+                                <button type="submit" class="btn btn-secondary btn-sm">Dismiss</button>
+                            </form>
+                        </div>
+                    @endif
                 </td>
                 <td>{{ $decision['rationale'] }}</td>
             </tr>

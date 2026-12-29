@@ -19,3 +19,4 @@ dashboard/storage/framework/views/*
 !dashboard/storage/framework/views/.gitkeep
 dashboard/storage/framework/cache/data/*
 !dashboard/storage/framework/cache/data/.gitkeep
+dashboard/storage/logs/*.log

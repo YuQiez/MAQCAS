@@ -83,6 +83,7 @@ class AuditDebateRound(BaseModel):
 class AuditClusterDecision(BaseModel):
     """Scrubbed per-cluster verdict, votes, optional arbitration, and final routing tier."""
 
+    finding_id: str = Field(default="")
     cluster_id: str
     file_path: str
     line_start: int
@@ -97,6 +98,9 @@ class AuditClusterDecision(BaseModel):
     consensus_confidence: float
     routing: RoutingAction
     rationale: str
+    remediation: str = Field(default="")
+    human_action_status: Literal["pending", "approved_posted", "dismissed"] = "pending"
+    human_action_note: str = Field(default="")
 
 
 class ConsensusAuditRecord(BaseModel):
@@ -223,6 +227,7 @@ def build_consensus_audit_record(
         )
         audit_decisions.append(
             AuditClusterDecision(
+                finding_id=dec.cluster_id,
                 cluster_id=dec.cluster_id,
                 file_path=dec.finding.file_path,
                 line_start=dec.finding.line_start,
@@ -247,6 +252,7 @@ def build_consensus_audit_record(
                 consensus_confidence=dec.consensus_confidence,
                 routing=dec.routing,
                 rationale=scrub_diff_and_pii(dec.rationale),
+                remediation=scrub_diff_and_pii(dec.finding.remediation),
             )
         )
 
@@ -302,22 +308,61 @@ class AuditStore:
     def get_audit(self, audit_id: str) -> ConsensusAuditRecord | None:
         return self._by_id.get(audit_id)
 
-    def list_audits(self, limit: int = 50) -> list[ConsensusAuditRecord]:
-        return list(reversed(self._records))[:limit]
+    def list_audits(
+        self,
+        limit: int = 50,
+        repo_full_name: str | None = None,
+    ) -> list[ConsensusAuditRecord]:
+        items = list(reversed(self._records))
+        if repo_full_name:
+            target = repo_full_name.strip().lower()
+            items = [r for r in items if r.repo_full_name.lower() == target]
+        return items[:limit]
+
+    def update_finding_action(
+        self,
+        audit_id: str,
+        finding_id: str,
+        action_status: Literal["approved_posted", "dismissed"],
+        note: str = "",
+    ) -> AuditClusterDecision | None:
+        audit = self._by_id.get(audit_id)
+        if audit is None:
+            return None
+        for decision in audit.decisions:
+            if decision.finding_id == finding_id or decision.cluster_id == finding_id:
+                decision.human_action_status = action_status
+                decision.human_action_note = scrub_diff_and_pii(note)
+                if action_status == "approved_posted":
+                    audit.inline_comments_posted += 1
+                return decision
+        return None
 
     def record_webhook_event(self, event: WebhookActivityEvent) -> None:
         self._events.append(event)
 
-    def list_webhook_events(self, limit: int = 50) -> list[WebhookActivityEvent]:
-        return list(reversed(self._events))[:limit]
+    def list_webhook_events(
+        self,
+        limit: int = 50,
+        repo_full_name: str | None = None,
+    ) -> list[WebhookActivityEvent]:
+        items = list(reversed(self._events))
+        if repo_full_name:
+            target = repo_full_name.strip().lower()
+            items = [e for e in items if e.repo_full_name.lower() == target]
+        return items[:limit]
 
     def compute_metrics(
         self,
         active_concurrent_reviews: int = 0,
         max_concurrent_reviews: int = 50,
         token_budget_limit: int = 100_000,
+        repo_full_name: str | None = None,
     ) -> ObservabilityMetrics:
         records = list(self._records)
+        if repo_full_name:
+            target = repo_full_name.strip().lower()
+            records = [r for r in records if r.repo_full_name.lower() == target]
         roles = [AgentRole.SECURITY.value, AgentRole.PERFORMANCE.value, AgentRole.CLEAN_CODE.value]
         empty_matrix = {
             r1: {r2: (1.0 if r1 == r2 else 0.0) for r2 in roles}

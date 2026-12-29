@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 from abc import ABC, abstractmethod
 from typing import Any, ClassVar, Generic, TypeVar
@@ -22,16 +23,65 @@ from src.config.settings import MACQASSettings
 from src.parser.diff_parser import estimate_tokens
 from src.parser.models import ParsedPRContext
 
+logger = logging.getLogger(__name__)
+
 CODE_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
+FENCED_BLOCK_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL | re.IGNORECASE)
+THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+TRAILING_COMMA_RE = re.compile(r",\s*([}\]])")
 
 TResult = TypeVar("TResult")
 
 
+def _try_parse_json_object(text: str) -> dict[str, Any] | None:
+    """Attempt strict JSON object parsing with light recovery for trailing commas and trailing prose."""
+    if not text or "{" not in text:
+        return None
+    candidates = [text, TRAILING_COMMA_RE.sub(r"\1", text)]
+    decoder = json.JSONDecoder(strict=False)
+    for candidate in candidates:
+        try:
+            obj = json.loads(candidate, strict=False)
+            if isinstance(obj, dict):
+                return obj
+        except json.JSONDecodeError:
+            pass
+        brace_idx = candidate.find("{")
+        if brace_idx != -1:
+            try:
+                obj, _ = decoder.raw_decode(candidate, brace_idx)
+                if isinstance(obj, dict):
+                    return obj
+            except json.JSONDecodeError:
+                pass
+    return None
+
+
 def extract_json_text(raw_content: str) -> str:
-    """Strip optional Markdown JSON code fences before strict JSON decoding."""
-    stripped = raw_content.strip()
+    """Extract a JSON object from raw LLM output (handles <think> tags, fences, and prose wrappers)."""
+    stripped = THINK_BLOCK_RE.sub("", raw_content).strip()
     if stripped.startswith("```"):
         stripped = CODE_FENCE_RE.sub("", stripped).strip()
+        return stripped
+
+    fenced_match = FENCED_BLOCK_RE.search(stripped)
+    if fenced_match:
+        return fenced_match.group(1).strip()
+
+    if stripped.startswith("{"):
+        return stripped
+
+    # Handle models that prepend brief prose before a valid JSON object.
+    brace_idx = stripped.find("{")
+    if brace_idx != -1:
+        decoder = json.JSONDecoder()
+        try:
+            obj, end_idx = decoder.raw_decode(stripped, brace_idx)
+            if isinstance(obj, dict):
+                return stripped[brace_idx:end_idx]
+        except json.JSONDecodeError:
+            pass
+
     return stripped
 
 
@@ -63,11 +113,16 @@ class BaseAgent(ABC, Generic[TResult]):
         return estimate_tokens(self.system_prompt) + 256 + self._settings.llm_max_output_tokens
 
     def build_user_prompt(self, context: ParsedPRContext) -> str:
-        """Assemble the deterministic user prompt from normalized PR diff context."""
+        """Assemble the deterministic user prompt from normalized PR diff and optional repo profile."""
         truncation_notice = (
             "YES (diff was deterministically truncated to respect the token budget cap)"
             if context.budget_report.truncated
             else "NO"
+        )
+        repo_profile_block = (
+            f"Repository Context Profile:\n{context.repo_context_summary}\n\n"
+            if context.repo_context_summary.strip()
+            else ""
         )
         return (
             f"Repository: {context.repo_full_name}\n"
@@ -76,8 +131,10 @@ class BaseAgent(ABC, Generic[TResult]):
             f"Files Included: {len(context.budget_report.included_files)}\n"
             f"Files Omitted: {len(context.budget_report.omitted_files)}\n"
             f"Budget Truncated: {truncation_notice}\n\n"
+            f"{repo_profile_block}"
             "Normalized Diff:\n"
-            f"{context.rendered_diff or '[No reviewable text diff in this pull request]'}"
+            f"{context.rendered_diff or '[No reviewable text diff in this pull request]'}\n\n"
+            "Return ONLY a single valid JSON object matching the required schema (no prose)."
         )
 
     async def _invoke_deterministic_prompt(
@@ -115,12 +172,20 @@ class BaseAgent(ABC, Generic[TResult]):
         )
         response = await self._llm_client.complete_json(request)
 
-        try:
-            parsed_json = json.loads(extract_json_text(response.content))
-        except json.JSONDecodeError as exc:
+        extracted = extract_json_text(response.content)
+        parsed_json = _try_parse_json_object(extracted)
+        if parsed_json is None:
+            preview = response.content[:180].replace("\n", " ")
+            logger.warning(
+                "%s received non-JSON LLM output (len=%d, preview=%r)",
+                self.__class__.__name__,
+                len(response.content),
+                preview,
+            )
             raise ValueError(
-                f"{self.__class__.__name__} received non-JSON output from LLM."
-            ) from exc
+                f"{self.__class__.__name__} received non-JSON output from LLM "
+                f"(len={len(response.content)}, preview={preview!r})."
+            )
 
         if not isinstance(parsed_json, dict):
             raise ValueError(
@@ -282,9 +347,10 @@ class BaseAgent(ABC, Generic[TResult]):
                 )
             validated_findings.append(finding)
 
+        default_summary = f"{self.agent_role.value.replace('_', ' ').title()} review completed."
         result = AgentReviewResult(
             agent_role=self.agent_role,
-            summary=str(parsed_json.get("summary") or "").strip(),
+            summary=str(parsed_json.get("summary") or "").strip() or default_summary,
             findings=validated_findings,
             model_used=response.model or self._settings.llm_model,
             deterministic_seed=self._settings.llm_seed,

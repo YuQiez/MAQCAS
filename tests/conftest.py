@@ -179,8 +179,9 @@ class MockDeterministicLLMClient:
 
 @pytest.fixture
 def test_settings() -> MACQASSettings:
-    """Provide isolated deterministic settings for tests."""
+    """Provide isolated deterministic settings for tests (independent of local .env)."""
     return MACQASSettings(
+        _env_file=None,
         llm_api_key=SecretStr("test-llm-key"),
         llm_model="gpt-4o-mini",
         llm_temperature=0.0,
@@ -191,6 +192,7 @@ def test_settings() -> MACQASSettings:
         max_concurrent_reviews=50,
         github_token=SecretStr("test-github-token"),
         github_webhook_secret=SecretStr(TEST_WEBHOOK_SECRET),
+        macqas_internal_api_token=SecretStr("macqas-dev-internal-token"),
         enable_background_worker=False,
     )
 
