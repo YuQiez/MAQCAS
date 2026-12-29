@@ -1,0 +1,119 @@
+"""Deterministic commercial AI API adapter enforcing temperature=0 and greedy decoding."""
+
+from __future__ import annotations
+
+from typing import Any, Protocol, runtime_checkable
+
+import httpx
+from pydantic import BaseModel, Field, field_validator
+
+
+class DeterministicLLMRequest(BaseModel):
+    """Validated request parameters enforcing deterministic inference."""
+
+    system_prompt: str = Field(..., min_length=1)
+    user_prompt: str = Field(..., min_length=1)
+    model: str = Field(..., min_length=1)
+    temperature: float = Field(default=0.0, ge=0.0, le=0.0)
+    top_p: float = Field(default=1.0, ge=0.0, le=1.0)
+    do_sample: bool = Field(default=False)
+    seed: int = Field(default=42, ge=0)
+    max_output_tokens: int = Field(default=4096, ge=256, le=32_768)
+
+    @field_validator("do_sample")
+    @classmethod
+    def _reject_sampling(cls, value: bool) -> bool:
+        if value:
+            raise ValueError("Sampling must remain disabled (do_sample=False).")
+        return value
+
+
+class DeterministicLLMResponse(BaseModel):
+    """Structured response wrapper from a deterministic LLM call."""
+
+    content: str
+    model: str
+    prompt_tokens: int = Field(default=0, ge=0)
+    completion_tokens: int = Field(default=0, ge=0)
+    total_tokens: int = Field(default=0, ge=0)
+
+
+@runtime_checkable
+class DeterministicLLMClient(Protocol):
+    """Injectable protocol for deterministic JSON completions."""
+
+    async def complete_json(self, request: DeterministicLLMRequest) -> DeterministicLLMResponse:
+        """Execute a deterministic JSON completion request."""
+        ...
+
+    async def close(self) -> None:
+        """Release underlying HTTP resources."""
+        ...
+
+
+class CommercialLLMClient:
+    """Async HTTPX adapter for OpenAI-compatible commercial AI chat completion APIs."""
+
+    def __init__(
+        self,
+        api_key: str,
+        api_base_url: str = "https://api.openai.com/v1",
+        timeout_seconds: float = 60.0,
+        http_client: httpx.AsyncClient | None = None,
+    ) -> None:
+        self._api_base_url = api_base_url.rstrip("/")
+        self._owns_client = http_client is None
+        headers = {
+            "Content-Type": "application/json",
+        }
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        self._client = http_client or httpx.AsyncClient(
+            base_url=self._api_base_url,
+            headers=headers,
+            timeout=httpx.Timeout(timeout_seconds),
+        )
+
+    def build_payload(self, request: DeterministicLLMRequest) -> dict[str, Any]:
+        """Construct a strictly deterministic OpenAI-compatible request payload."""
+        if request.temperature != 0.0 or request.do_sample:
+            raise ValueError("CommercialLLMClient requires temperature=0.0 and do_sample=False.")
+        return {
+            "model": request.model,
+            "temperature": 0.0,
+            "top_p": request.top_p,
+            "seed": request.seed,
+            "max_tokens": request.max_output_tokens,
+            "response_format": {"type": "json_object"},
+            "messages": [
+                {"role": "system", "content": request.system_prompt},
+                {"role": "user", "content": request.user_prompt},
+            ],
+        }
+
+    async def complete_json(self, request: DeterministicLLMRequest) -> DeterministicLLMResponse:
+        payload = self.build_payload(request)
+        response = await self._client.post("/chat/completions", json=payload)
+        response.raise_for_status()
+        data = response.json()
+
+        choices = data.get("choices") or []
+        if not choices or not isinstance(choices[0], dict):
+            raise ValueError("LLM response contained no choices.")
+        message = choices[0].get("message") or {}
+        content = message.get("content")
+        if not isinstance(content, str) or not content.strip():
+            raise ValueError("LLM response choice contained empty content.")
+
+        usage = data.get("usage") or {}
+        return DeterministicLLMResponse(
+            content=content,
+            model=str(data.get("model") or request.model),
+            prompt_tokens=int(usage.get("prompt_tokens", 0) or 0),
+            completion_tokens=int(usage.get("completion_tokens", 0) or 0),
+            total_tokens=int(usage.get("total_tokens", 0) or 0),
+        )
+
+    async def close(self) -> None:
+        if self._owns_client:
+            await self._client.aclose()
