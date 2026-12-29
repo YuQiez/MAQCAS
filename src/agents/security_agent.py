@@ -82,7 +82,7 @@ class SecurityAgent(BaseAgent[SecurityReviewResult]):
 
     @property
     def system_prompt(self) -> str:
-        return SECURITY_AGENT_SYSTEM_PROMPT
+        return self._persona_override or SECURITY_AGENT_SYSTEM_PROMPT
 
     async def analyze(
         self,

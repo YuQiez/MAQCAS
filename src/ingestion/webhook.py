@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 import hashlib
 import hmac
 import json
@@ -83,6 +84,29 @@ def _record_webhook_activity(
         )
 
 
+def _check_and_record_delivery_id(request: Request, delivery_id: str | None) -> bool:
+    """Return True if `delivery_id` was already processed (Ch. 3.2 webhook idempotency)."""
+    if not delivery_id:
+        return False
+    seen_queue: deque[str] | None = getattr(request.app.state, "seen_delivery_ids_queue", None)
+    seen_set: set[str] | None = getattr(request.app.state, "seen_delivery_ids_set", None)
+    if seen_queue is None or seen_set is None:
+        seen_queue = deque(maxlen=2000)
+        seen_set = set()
+        request.app.state.seen_delivery_ids_queue = seen_queue
+        request.app.state.seen_delivery_ids_set = seen_set
+
+    if delivery_id in seen_set:
+        return True
+
+    if len(seen_queue) == seen_queue.maxlen and seen_queue:
+        evicted = seen_queue.popleft()
+        seen_set.discard(evicted)
+    seen_queue.append(delivery_id)
+    seen_set.add(delivery_id)
+    return False
+
+
 @router.post("/github", response_model=WebhookResponse)
 async def github_webhook(
     request: Request,
@@ -114,6 +138,23 @@ async def github_webhook(
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or missing GitHub webhook signature.",
+        )
+
+    if _check_and_record_delivery_id(request, x_github_delivery):
+        reason = f"Duplicate GitHub webhook delivery ignored: {x_github_delivery}"
+        _record_webhook_activity(
+            request,
+            delivery_id=x_github_delivery,
+            event_type=x_github_event or "pull_request",
+            action="",
+            status_label="ignored",
+            reason=reason,
+        )
+        response.status_code = status.HTTP_200_OK
+        return WebhookResponse(
+            status="ignored",
+            reason=reason,
+            delivery_id=x_github_delivery,
         )
 
     if x_github_event != "pull_request":

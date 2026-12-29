@@ -159,6 +159,7 @@ class GitHubCommenter:
         deterministic_seed: int = 42,
         parsed_context: ParsedPRContext | None = None,
         budget_report: TokenBudgetReport | None = None,
+        audit_url: str | None = None,
     ) -> FulfillmentResult:
         """Publish consensus summary + inline comments for >= 0.8 findings with safe fallback."""
         effective_budget = budget_report or (
@@ -167,6 +168,7 @@ class GitHubCommenter:
         inline_comments, _ = build_consensus_inline_comments(
             decisions=outcome.auto_post_findings,
             parsed_context=parsed_context,
+            audit_url=audit_url,
         )
         summary_body = format_consensus_summary_comment(
             outcome=outcome,
@@ -174,6 +176,7 @@ class GitHubCommenter:
             model_used=model_used,
             deterministic_seed=deterministic_seed,
             budget_report=effective_budget,
+            audit_url=audit_url,
         )
 
         supports_inline = callable(getattr(self._github_client, "post_pr_review", None))
@@ -209,6 +212,7 @@ class GitHubCommenter:
                     deterministic_seed=deterministic_seed,
                     budget_report=effective_budget,
                     inline_fallback_notice=True,
+                    audit_url=audit_url,
                 )
                 api_response = await self._github_client.post_pr_comment(
                     repo_full_name=repo_full_name,

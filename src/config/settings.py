@@ -128,7 +128,7 @@ class MACQASSettings(BaseSettings):
         description="Start the background Redis worker inside the FastAPI lifespan.",
     )
 
-    # Iteration 3: Debate, Consensus & Dashboard Settings
+    # Debate, Consensus & Internal Dashboard API Settings
     enable_consensus_debate: bool = Field(
         default=True,
         description="Enable multi-round cross-examination debate and consensus routing.",
@@ -163,9 +163,13 @@ class MACQASSettings(BaseSettings):
         le=3,
         description="Hard upper limit on multi-agent debate rounds (max 3 to protect CR_07).",
     )
-    github_oauth_client_id: str = Field(
-        default="macqas-dev-oauth-client",
-        description="GitHub OAuth App client ID for Dashboard Project Lead login stub.",
+    macqas_internal_api_token: SecretStr = Field(
+        default=SecretStr("macqas-dev-internal-token"),
+        description="Bearer token protecting internal FastAPI /api/v1 endpoints consumed by Laravel.",
+    )
+    dashboard_base_url: str = Field(
+        default="http://localhost:8080",
+        description="Base URL of the decoupled Laravel System Dashboard for PR audit trail links.",
     )
 
     @field_validator("llm_do_sample")
@@ -175,7 +179,7 @@ class MACQASSettings(BaseSettings):
             raise ValueError("llm_do_sample must be False to guarantee deterministic decoding.")
         return value
 
-    @field_validator("llm_api_base_url", "github_api_base_url")
+    @field_validator("llm_api_base_url", "github_api_base_url", "dashboard_base_url")
     @classmethod
     def _strip_trailing_slash(cls, value: str) -> str:
         return value.rstrip("/")

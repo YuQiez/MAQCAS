@@ -50,7 +50,7 @@ class PerformanceAgent(BaseAgent[AgentReviewResult]):
 
     @property
     def system_prompt(self) -> str:
-        return PERFORMANCE_AGENT_SYSTEM_PROMPT
+        return self._persona_override or PERFORMANCE_AGENT_SYSTEM_PROMPT
 
     async def analyze(
         self,

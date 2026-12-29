@@ -1,32 +1,31 @@
-"""FastAPI Dashboard UI routes and JSON APIs for Hub, Audit Trail, Observability, and Config."""
+"""Versioned internal JSON REST API (/api/v1) for the decoupled Laravel System Dashboard."""
 
 from __future__ import annotations
 
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
-from fastapi.responses import HTMLResponse
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from src.agents.schemas import AgentRole
 from src.config.settings import MACQASSettings, get_settings
 from src.consensus.audit import AuditStore, ConsensusAuditRecord, ObservabilityMetrics
 from src.consensus.config import ConsensusConfig
-from src.dashboard.auth import auth_router, get_current_lead
-from src.dashboard.templates import (
-    render_config_view,
-    render_dashboard_hub,
-    render_observability_view,
-    render_pr_audit_trail,
-)
+from src.dashboard.auth import verify_internal_bearer_token
 from src.orchestrator.debate import DebateEngine
 
-dashboard_router = APIRouter(tags=["dashboard"])
-dashboard_router.include_router(auth_router)
+dashboard_router = APIRouter(
+    prefix="/api/v1",
+    tags=["internal-api-v1"],
+    dependencies=[Depends(verify_internal_bearer_token)],
+)
 
 
-class DashboardConfigUpdate(BaseModel):
-    """Validated payload for live AI & Consensus configuration updates (no secrets)."""
+class ConsensusConfigUpdate(BaseModel):
+    """Validated payload for updating non-secret AI & consensus configuration (CR_06)."""
+
+    # Reject unknown fields (such as raw api_key / github_token attempts) strictly.
+    model_config = ConfigDict(extra="forbid")
 
     consensus_threshold: float | None = Field(default=None, ge=0.0, le=1.0)
     similarity_threshold: float | None = Field(default=None, ge=0.0, le=1.0)
@@ -34,6 +33,7 @@ class DashboardConfigUpdate(BaseModel):
     human_review_threshold: float | None = Field(default=None, ge=0.0, le=1.0)
     max_debate_rounds: int | None = Field(default=None, ge=1, le=3)
     agent_weights: dict[AgentRole, float] | None = None
+    agent_personas: dict[AgentRole, str] | None = None
     llm_model: str | None = Field(default=None, min_length=1)
     llm_provider: Literal["openai_compatible", "ollama"] | None = None
 
@@ -63,7 +63,7 @@ def _serialize_sanitized_config(
     settings: MACQASSettings,
     config: ConsensusConfig,
 ) -> dict[str, Any]:
-    """Return AI & Consensus configuration strictly omitting all secret values."""
+    """Return AI & Consensus config strictly omitting all secret credentials (CR_06)."""
     return {
         "consensus_threshold": config.consensus_threshold,
         "similarity_threshold": config.similarity_threshold,
@@ -72,6 +72,7 @@ def _serialize_sanitized_config(
         "max_debate_rounds": config.max_debate_rounds,
         "convergence_confidence_delta": config.convergence_confidence_delta,
         "agent_weights": {role.value: weight for role, weight in config.agent_weights.items()},
+        "agent_personas": {role.value: prompt for role, prompt in config.agent_personas.items()},
         "llm_provider": settings.llm_provider,
         "llm_model": settings.llm_model,
         "llm_temperature": settings.llm_temperature,
@@ -85,128 +86,86 @@ def _serialize_sanitized_config(
     }
 
 
-@dashboard_router.get("/dashboard", response_class=HTMLResponse)
-async def dashboard_hub_view(
-    request: Request,
-    settings: MACQASSettings = Depends(get_settings),
-) -> HTMLResponse:
-    """Main Dashboard Hub: webhook feed, recent PR summaries, latency SLA, concurrency."""
-    store = _get_audit_store(request)
-    metrics = store.compute_metrics(
-        active_concurrent_reviews=_get_active_concurrency(request),
-        max_concurrent_reviews=settings.max_concurrent_reviews,
-        token_budget_limit=settings.token_budget,
-    )
-    return HTMLResponse(
-        render_dashboard_hub(
-            metrics=metrics,
-            audits=store.list_audits(limit=25),
-            events=store.list_webhook_events(limit=25),
-            session=get_current_lead(request),
-        )
-    )
-
-
-@dashboard_router.get("/dashboard/pr/{audit_id}", response_class=HTMLResponse)
-async def dashboard_pr_audit_view(
-    audit_id: str,
-    request: Request,
-) -> HTMLResponse:
-    """PR Audit Trail View (Branch A): header, verdict card, line map, debate accordion, Meta-Agent panel."""
-    store = _get_audit_store(request)
-    audit = store.get_audit(audit_id)
-    if audit is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Audit record '{audit_id}' not found.",
-        )
-    return HTMLResponse(
-        render_pr_audit_trail(
-            audit=audit,
-            session=get_current_lead(request),
-        )
-    )
-
-
-@dashboard_router.get("/dashboard/observability", response_class=HTMLResponse)
-async def dashboard_observability_view(
-    request: Request,
-    settings: MACQASSettings = Depends(get_settings),
-) -> HTMLResponse:
-    """System Observability View (Branch B): latency, throughput, concurrency, token budget."""
-    store = _get_audit_store(request)
-    metrics = store.compute_metrics(
-        active_concurrent_reviews=_get_active_concurrency(request),
-        max_concurrent_reviews=settings.max_concurrent_reviews,
-        token_budget_limit=settings.token_budget,
-    )
-    return HTMLResponse(
-        render_observability_view(
-            metrics=metrics,
-            session=get_current_lead(request),
-        )
-    )
-
-
-@dashboard_router.get("/dashboard/config", response_class=HTMLResponse)
-async def dashboard_config_view(
-    request: Request,
-    settings: MACQASSettings = Depends(get_settings),
-) -> HTMLResponse:
-    """AI & Consensus Configuration View (no secrets exposed)."""
-    config = _get_consensus_config(request, settings)
-    payload = _serialize_sanitized_config(settings, config)
-    return HTMLResponse(
-        render_config_view(
-            config_payload=payload,
-            session=get_current_lead(request),
-        )
-    )
-
-
-@dashboard_router.get("/api/dashboard/overview")
-async def api_dashboard_overview(
+@dashboard_router.get("/dashboard/hub")
+async def api_v1_dashboard_hub(
     request: Request,
     settings: MACQASSettings = Depends(get_settings),
 ) -> dict[str, Any]:
-    """JSON overview backing the live Dashboard Hub."""
+    """Main Dashboard Hub payload: webhook status, concurrency (/50), latency, recent PRs."""
     store = _get_audit_store(request)
+    active = _get_active_concurrency(request)
     metrics = store.compute_metrics(
-        active_concurrent_reviews=_get_active_concurrency(request),
+        active_concurrent_reviews=active,
         max_concurrent_reviews=settings.max_concurrent_reviews,
         token_budget_limit=settings.token_budget,
     )
+    events = store.list_webhook_events(limit=25)
+    audits = store.list_audits(limit=25)
+
     return {
-        "metrics": metrics.model_dump(mode="json"),
-        "recent_audits": [a.model_dump(mode="json") for a in store.list_audits(limit=25)],
-        "webhook_events": [e.model_dump(mode="json") for e in store.list_webhook_events(limit=25)],
+        "webhook_listener": {
+            "status": "online" if getattr(request.app.state, "review_queue", None) is not None else "degraded",
+            "events_received": len(events),
+            "last_event_at": events[0].timestamp.isoformat() if events else None,
+        },
+        "concurrency": {
+            "active": active,
+            "max": settings.max_concurrent_reviews,
+        },
+        "latency": {
+            "median_seconds": metrics.median_latency_seconds,
+            "median_sla_seconds": metrics.latency_sla_seconds,
+            "median_within_sla": metrics.latency_within_sla,
+            "p95_seconds": metrics.p95_latency_seconds,
+            "p95_sla_seconds": metrics.p95_latency_sla_seconds,
+            "p95_within_sla": metrics.p95_latency_within_sla,
+        },
+        "prs_analyzed_today": metrics.prs_analyzed_today,
+        "total_reviews": metrics.total_reviews,
+        "webhook_feed": [e.model_dump(mode="json") for e in events],
+        "recent_prs": [
+            {
+                "review_id": a.audit_id,
+                "repo_full_name": a.repo_full_name,
+                "pr_number": a.pr_number,
+                "pr_title": a.pr_title,
+                "head_sha": a.head_sha,
+                "debate_rounds_executed": a.debate_rounds_executed,
+                "auto_posted_count": a.auto_posted_count,
+                "human_review_count": a.human_review_count,
+                "discarded_count": a.discarded_count,
+                "meta_arbitrations_triggered": a.meta_arbitrations_triggered,
+                "total_tokens_used": a.total_tokens_used,
+                "latency_seconds": a.latency_seconds,
+                "final_routing_outcome": a.final_routing_outcome,
+                "created_at": a.created_at.isoformat(),
+            }
+            for a in audits
+        ],
     }
 
 
-@dashboard_router.get("/api/dashboard/audits", response_model=list[ConsensusAuditRecord])
-async def api_list_audits(request: Request) -> list[ConsensusAuditRecord]:
-    """List recent diff-scrubbed, non-PII PR audit records."""
-    return _get_audit_store(request).list_audits(limit=50)
-
-
-@dashboard_router.get("/api/dashboard/audits/{audit_id}", response_model=ConsensusAuditRecord)
-async def api_get_audit(audit_id: str, request: Request) -> ConsensusAuditRecord:
-    """Return a single PR Audit Trail JSON record (Branch A)."""
-    audit = _get_audit_store(request).get_audit(audit_id)
+@dashboard_router.get("/reviews/{review_id}/audit", response_model=ConsensusAuditRecord)
+async def api_v1_review_audit(
+    review_id: str,
+    request: Request,
+) -> ConsensusAuditRecord:
+    """Return a non-PII, diff-scrubbed PR Audit Trail record (CR_09)."""
+    audit = _get_audit_store(request).get_audit(review_id)
     if audit is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Audit record '{audit_id}' not found.",
+            detail=f"Review audit '{review_id}' not found.",
         )
     return audit
 
 
-@dashboard_router.get("/api/dashboard/observability", response_model=ObservabilityMetrics)
-async def api_observability_metrics(
+@dashboard_router.get("/observability", response_model=ObservabilityMetrics)
+async def api_v1_observability(
     request: Request,
     settings: MACQASSettings = Depends(get_settings),
 ) -> ObservabilityMetrics:
-    """Return latency SLA, concurrency, and token budget observability metrics (Branch B)."""
+    """Return latency SLAs (<=2m median / <=5m p95), token usage vs 100k, and Agent Agreement Matrix + Cohen's kappa."""
     store = _get_audit_store(request)
     return store.compute_metrics(
         active_concurrent_reviews=_get_active_concurrency(request),
@@ -215,27 +174,31 @@ async def api_observability_metrics(
     )
 
 
-@dashboard_router.get("/api/dashboard/config")
-async def api_get_config(
+@dashboard_router.get("/config/consensus")
+async def api_v1_get_consensus_config(
     request: Request,
     settings: MACQASSettings = Depends(get_settings),
 ) -> dict[str, Any]:
-    """Return sanitized AI & Consensus configuration (never exposes raw secrets)."""
+    """Read non-secret AI & consensus configuration (CR_06)."""
     config = _get_consensus_config(request, settings)
     return _serialize_sanitized_config(settings, config)
 
 
-@dashboard_router.put("/api/dashboard/config")
-async def api_update_config(
-    update: DashboardConfigUpdate,
+@dashboard_router.put("/config/consensus")
+async def api_v1_update_consensus_config(
+    update: ConsensusConfigUpdate,
     request: Request,
     settings: MACQASSettings = Depends(get_settings),
 ) -> dict[str, Any]:
-    """Validate and apply live AI & Consensus configuration updates."""
+    """Validate and apply non-secret AI & consensus configuration updates (CR_03, CR_06, CR_07)."""
     current = _get_consensus_config(request, settings)
     merged_weights = dict(current.agent_weights)
     if update.agent_weights is not None:
         merged_weights.update(update.agent_weights)
+
+    merged_personas = dict(current.agent_personas)
+    if update.agent_personas is not None:
+        merged_personas.update(update.agent_personas)
 
     candidate_data = {
         "consensus_threshold": (
@@ -267,6 +230,7 @@ async def api_update_config(
         "borderline_margin": current.borderline_margin,
         "specialization_boost": current.specialization_boost,
         "agent_weights": merged_weights,
+        "agent_personas": merged_personas,
     }
 
     try:
@@ -283,7 +247,7 @@ async def api_update_config(
     if update.llm_provider is not None:
         settings.llm_provider = update.llm_provider
 
-    # Propagate updated consensus config to live orchestrator engines if wired.
+    # Propagate updated thresholds, personas, and debate limits to live orchestrator components.
     orchestrator = getattr(request.app.state, "orchestrator", None)
     if orchestrator is not None:
         consensus_engine = getattr(orchestrator, "_consensus_engine", None)
@@ -296,5 +260,9 @@ async def api_update_config(
                 confidence_shift_threshold=validated.convergence_confidence_delta,
                 token_budget=settings.token_budget,
             )
+        for agent in getattr(orchestrator, "active_agents", []):
+            persona_text = validated.agent_personas.get(agent.agent_role)
+            if persona_text and hasattr(agent, "set_persona"):
+                agent.set_persona(persona_text)
 
     return _serialize_sanitized_config(settings, validated)

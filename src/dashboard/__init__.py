@@ -1,12 +1,10 @@
-"""MACQAS System Dashboard UI, OAuth stub, and Configuration API package."""
+"""Versioned internal REST API package (/api/v1) for the decoupled Laravel dashboard."""
 
-from src.dashboard.auth import SESSION_COOKIE_NAME, auth_router, get_current_lead
-from src.dashboard.router import DashboardConfigUpdate, dashboard_router
+from src.dashboard.auth import verify_internal_bearer_token
+from src.dashboard.router import ConsensusConfigUpdate, dashboard_router
 
 __all__ = [
-    "DashboardConfigUpdate",
-    "SESSION_COOKIE_NAME",
-    "auth_router",
+    "ConsensusConfigUpdate",
     "dashboard_router",
-    "get_current_lead",
+    "verify_internal_bearer_token",
 ]

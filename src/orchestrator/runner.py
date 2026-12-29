@@ -318,6 +318,7 @@ class ReviewOrchestrator:
             outcome=outcome,
         )
 
+        audit_url = f"{self._settings.dashboard_base_url}/reviews/{provisional_audit.audit_id}/audit"
         fulfillment = await self._commenter.post_consensus_review(
             repo_full_name=job.repo_full_name,
             pr_number=job.pr_number,
@@ -328,6 +329,7 @@ class ReviewOrchestrator:
             deterministic_seed=self._settings.llm_seed,
             parsed_context=parsed_context,
             budget_report=parsed_context.budget_report,
+            audit_url=audit_url,
         )
         session.comment_body = fulfillment.summary_body
         session.inline_comments_posted = fulfillment.inline_comments_posted

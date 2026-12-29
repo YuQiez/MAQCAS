@@ -47,6 +47,11 @@ class BaseAgent(ABC, Generic[TResult]):
     ) -> None:
         self._llm_client = llm_client
         self._settings = settings
+        self._persona_override: str | None = None
+
+    def set_persona(self, prompt: str | None) -> None:
+        """Apply a runtime persona prompt override (or reset to static default when None)."""
+        self._persona_override = prompt.strip() if prompt and prompt.strip() else None
 
     @property
     @abstractmethod

@@ -143,12 +143,16 @@ class WebhookActivityEvent(BaseModel):
 
 
 class ObservabilityMetrics(BaseModel):
-    """Aggregated system observability metrics for Dashboard Hub & Observability View."""
+    """Aggregated system observability metrics aligned with Chapter 1 & Chapter 3 SLAs."""
 
     total_reviews: int = 0
+    prs_analyzed_today: int = 0
     median_latency_seconds: float = 0.0
     latency_sla_seconds: float = 120.0
     latency_within_sla: bool = True
+    p95_latency_seconds: float = 0.0
+    p95_latency_sla_seconds: float = 300.0
+    p95_latency_within_sla: bool = True
     avg_tokens_used: float = 0.0
     max_tokens_used: int = 0
     token_budget_limit: int = 100_000
@@ -159,6 +163,9 @@ class ObservabilityMetrics(BaseModel):
     total_human_review: int = 0
     total_discarded: int = 0
     total_meta_arbitrations: int = 0
+    agent_agreement_matrix: dict[str, dict[str, float]] = Field(default_factory=dict)
+    cohens_kappa: float = 0.0
+    cohens_kappa_target: float = 0.6
 
 
 def build_consensus_audit_record(
@@ -311,25 +318,42 @@ class AuditStore:
         token_budget_limit: int = 100_000,
     ) -> ObservabilityMetrics:
         records = list(self._records)
+        roles = [AgentRole.SECURITY.value, AgentRole.PERFORMANCE.value, AgentRole.CLEAN_CODE.value]
+        empty_matrix = {
+            r1: {r2: (1.0 if r1 == r2 else 0.0) for r2 in roles}
+            for r1 in roles
+        }
         if not records:
             return ObservabilityMetrics(
                 active_concurrent_reviews=active_concurrent_reviews,
                 max_concurrent_reviews=max_concurrent_reviews,
                 token_budget_limit=token_budget_limit,
+                agent_agreement_matrix=empty_matrix,
             )
 
-        latencies = [r.latency_seconds for r in records]
+        today_utc = datetime.now(timezone.utc).date()
+        prs_today = sum(1 for r in records if r.created_at.astimezone(timezone.utc).date() == today_utc)
+
+        latencies = sorted(r.latency_seconds for r in records)
         tokens = [r.total_tokens_used for r in records]
         median_lat = round(float(statistics.median(latencies)), 3)
+        p95_index = min(len(latencies) - 1, max(0, int(round(0.95 * (len(latencies) - 1)))))
+        p95_lat = round(float(latencies[p95_index]), 3)
         avg_tok = round(sum(tokens) / len(tokens), 1)
         max_tok = max(tokens)
         utilization = round((avg_tok / token_budget_limit) * 100.0, 2) if token_budget_limit else 0.0
 
+        matrix, kappa = _compute_agent_agreement_and_kappa(records, roles)
+
         return ObservabilityMetrics(
             total_reviews=len(records),
+            prs_analyzed_today=prs_today,
             median_latency_seconds=median_lat,
             latency_sla_seconds=120.0,
             latency_within_sla=median_lat <= 120.0,
+            p95_latency_seconds=p95_lat,
+            p95_latency_sla_seconds=300.0,
+            p95_latency_within_sla=p95_lat <= 300.0,
             avg_tokens_used=avg_tok,
             max_tokens_used=max_tok,
             token_budget_limit=token_budget_limit,
@@ -340,4 +364,72 @@ class AuditStore:
             total_human_review=sum(r.human_review_count for r in records),
             total_discarded=sum(r.discarded_count for r in records),
             total_meta_arbitrations=sum(r.meta_arbitrations_triggered for r in records),
+            agent_agreement_matrix=matrix,
+            cohens_kappa=kappa,
+            cohens_kappa_target=0.6,
         )
+
+
+def _compute_agent_agreement_and_kappa(
+    records: list[ConsensusAuditRecord],
+    roles: list[str],
+) -> tuple[dict[str, dict[str, float]], float]:
+    """Compute pairwise Agent Agreement Matrix and binary Cohen's kappa across consensus votes."""
+    pair_agree: dict[tuple[str, str], int] = {}
+    pair_total: dict[tuple[str, str], int] = {}
+    # Contingency counts for binary Cohen's kappa (corroborate=1 vs rebut=0) across all rater pairs.
+    n11 = 0
+    n10 = 0
+    n01 = 0
+    n00 = 0
+
+    for rec in records:
+        for decision in rec.decisions:
+            binary_votes = {
+                v.voter_role.value: (1 if v.stance == CrossExamStance.CORROBORATE else 0)
+                for v in decision.votes
+                if v.stance in (CrossExamStance.CORROBORATE, CrossExamStance.REBUT)
+            }
+            voted_roles = sorted(binary_votes.keys())
+            for idx, r_a in enumerate(voted_roles):
+                for r_b in voted_roles[idx + 1 :]:
+                    va, vb = binary_votes[r_a], binary_votes[r_b]
+                    pair_total[(r_a, r_b)] = pair_total.get((r_a, r_b), 0) + 1
+                    pair_total[(r_b, r_a)] = pair_total.get((r_b, r_a), 0) + 1
+                    if va == vb:
+                        pair_agree[(r_a, r_b)] = pair_agree.get((r_a, r_b), 0) + 1
+                        pair_agree[(r_b, r_a)] = pair_agree.get((r_b, r_a), 0) + 1
+                    if va == 1 and vb == 1:
+                        n11 += 1
+                    elif va == 1 and vb == 0:
+                        n10 += 1
+                    elif va == 0 and vb == 1:
+                        n01 += 1
+                    else:
+                        n00 += 1
+
+    matrix: dict[str, dict[str, float]] = {}
+    for r1 in roles:
+        matrix[r1] = {}
+        for r2 in roles:
+            if r1 == r2:
+                matrix[r1][r2] = 1.0
+            else:
+                tot = pair_total.get((r1, r2), 0)
+                matrix[r1][r2] = round(pair_agree.get((r1, r2), 0) / tot, 4) if tot else 0.0
+
+    total_pairs = n11 + n10 + n01 + n00
+    if total_pairs == 0:
+        return matrix, 0.0
+
+    po = (n11 + n00) / total_pairs
+    p_yes_a = (n11 + n10) / total_pairs
+    p_yes_b = (n11 + n01) / total_pairs
+    p_no_a = (n01 + n00) / total_pairs
+    p_no_b = (n10 + n00) / total_pairs
+    pe = (p_yes_a * p_yes_b) + (p_no_a * p_no_b)
+    if pe >= 1.0:
+        kappa = 1.0 if po >= 1.0 else 0.0
+    else:
+        kappa = (po - pe) / (1.0 - pe)
+    return matrix, round(max(-1.0, min(1.0, kappa)), 4)

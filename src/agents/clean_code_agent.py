@@ -50,7 +50,7 @@ class CleanCodeAgent(BaseAgent[AgentReviewResult]):
 
     @property
     def system_prompt(self) -> str:
-        return CLEAN_CODE_AGENT_SYSTEM_PROMPT
+        return self._persona_override or CLEAN_CODE_AGENT_SYSTEM_PROMPT
 
     async def analyze(
         self,

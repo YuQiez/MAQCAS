@@ -1,4 +1,4 @@
-"""Unit & integration tests for the MACQAS System Dashboard UI, OAuth stub, Audit Views, and Config API."""
+"""Unit & integration tests for the bearer-protected /api/v1 internal REST API consumed by Laravel."""
 
 from __future__ import annotations
 
@@ -16,6 +16,7 @@ from src.consensus.audit import (
     AuditStore,
     AuditVoteSummary,
     ConsensusAuditRecord,
+    scrub_diff_and_pii,
 )
 from src.consensus.engine import RoutingAction
 from src.ingestion.queue import InMemoryReviewQueue
@@ -26,26 +27,38 @@ from tests.conftest import (
     sign_github_payload,
 )
 
+INTERNAL_TOKEN = "macqas-dev-internal-token"
 
-def _seed_sample_audit(with_meta_arbitration: bool = True) -> ConsensusAuditRecord:
+
+def _auth_headers(token: str = INTERNAL_TOKEN) -> dict[str, str]:
+    return {"Authorization": f"Bearer {token}"}
+
+
+def _seed_sample_audit(
+    audit_id: str = "audit-meta-1",
+    with_meta_arbitration: bool = True,
+    latency_seconds: float = 18.4,
+) -> ConsensusAuditRecord:
     arbitration = (
         AuditArbitrationSummary(
             verdict="accept",
             final_confidence=0.89,
-            rationale="Confirmed SQL injection risk overrides reachability objection.",
+            rationale=scrub_diff_and_pii(
+                "Confirmed SQL injection risk; scrubbed token ghp_secret1234567890abcd."
+            ),
             tokens_estimated=420,
         )
         if with_meta_arbitration
         else None
     )
     return ConsensusAuditRecord(
-        audit_id="audit-meta-1" if with_meta_arbitration else "audit-plain-2",
+        audit_id=audit_id,
         job_id="job-123",
         repo_full_name="acme/payments-api",
         pr_number=42 if with_meta_arbitration else 43,
         head_sha="abcdef1234567890",
         pr_title="Refactor user lookup query",
-        latency_seconds=18.4,
+        latency_seconds=latency_seconds,
         total_tokens_used=12_450,
         token_budget_limit=100_000,
         debate_rounds_executed=2,
@@ -54,7 +67,7 @@ def _seed_sample_audit(with_meta_arbitration: bool = True) -> ConsensusAuditReco
         debate_transcript=[
             AuditDebateRound(
                 round_number=1,
-                new_claims_count=2,
+                new_claims_count=1,
                 rebuttals_count=0,
                 corroborations_count=0,
                 max_confidence_shift=0.0,
@@ -91,7 +104,7 @@ def _seed_sample_audit(with_meta_arbitration: bool = True) -> ConsensusAuditReco
                 line_end=7,
                 severity=Severity.HIGH,
                 claim="SQL Injection via f-string interpolation",
-                supporting_roles=[AgentRole.SECURITY],
+                supporting_roles=[AgentRole.SECURITY, AgentRole.CLEAN_CODE],
                 votes=[
                     AuditVoteSummary(
                         voter_role=AgentRole.SECURITY,
@@ -100,9 +113,25 @@ def _seed_sample_audit(with_meta_arbitration: bool = True) -> ConsensusAuditReco
                         specialization_weight=1.8,
                         effective_weight=1.656,
                         rationale="Unsanitized interpolation in SQL statement.",
-                    )
+                    ),
+                    AuditVoteSummary(
+                        voter_role=AgentRole.CLEAN_CODE,
+                        stance=CrossExamStance.CORROBORATE,
+                        confidence=0.88,
+                        specialization_weight=1.0,
+                        effective_weight=0.88,
+                        rationale="Matches SQL injection pattern.",
+                    ),
+                    AuditVoteSummary(
+                        voter_role=AgentRole.PERFORMANCE,
+                        stance=CrossExamStance.REBUT if with_meta_arbitration else CrossExamStance.CORROBORATE,
+                        confidence=0.85,
+                        specialization_weight=1.0,
+                        effective_weight=0.85,
+                        rationale="Evaluated query path.",
+                    ),
                 ],
-                weighted_score=0.52 if with_meta_arbitration else 0.92,
+                weighted_score=0.52 if with_meta_arbitration else 1.0,
                 arbitration=arbitration,
                 final_verdict="accept",
                 consensus_confidence=0.89,
@@ -119,7 +148,7 @@ def _seed_sample_audit(with_meta_arbitration: bool = True) -> ConsensusAuditReco
     )
 
 
-async def test_dashboard_oauth_login_and_logout_stub(
+async def test_internal_api_rejects_missing_and_invalid_bearer_tokens(
     test_settings: MACQASSettings,
     memory_queue: InMemoryReviewQueue,
 ) -> None:
@@ -127,114 +156,107 @@ async def test_dashboard_oauth_login_and_logout_stub(
 
     async with app.router.lifespan_context(app):
         transport = httpx.ASGITransport(app=app)
-        async with httpx.AsyncClient(
-            transport=transport,
-            base_url="http://test",
-            follow_redirects=True,
-        ) as client:
-            login_page = await client.get("/dashboard/login")
-            assert login_page.status_code == 200
-            assert "Sign in with GitHub" in login_page.text
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            for endpoint in (
+                "/api/v1/dashboard/hub",
+                "/api/v1/reviews/audit-1/audit",
+                "/api/v1/observability",
+                "/api/v1/config/consensus",
+            ):
+                missing = await client.get(endpoint)
+                assert missing.status_code == 401
 
-            status_before = await client.get("/api/dashboard/auth/status")
-            assert status_before.json()["authenticated"] is False
+                malformed = await client.get(endpoint, headers={"Authorization": "Basic abc123"})
+                assert malformed.status_code == 401
 
-            oauth_resp = await client.get("/dashboard/auth/github")
-            assert oauth_resp.status_code == 200
-            assert "MACQAS Main Dashboard Hub" in oauth_resp.text
-            assert "Project Lead: project-lead" in oauth_resp.text
+                wrong = await client.get(endpoint, headers=_auth_headers("wrong-token"))
+                assert wrong.status_code == 403
 
-            status_after = await client.get("/api/dashboard/auth/status")
-            assert status_after.json()["authenticated"] is True
-            assert status_after.json()["role"] == "project_lead"
-
-            logout_resp = await client.post("/dashboard/logout")
-            assert logout_resp.status_code == 200
-            status_logged_out = await client.get("/api/dashboard/auth/status")
-            assert status_logged_out.json()["authenticated"] is False
+            # Legacy FastAPI server-rendered HTML dashboard routes are removed (decoupled into Laravel).
+            legacy = await client.get("/dashboard")
+            assert legacy.status_code == 404
 
 
-async def test_dashboard_hub_live_webhook_feed_and_audit_trail_views(
+async def test_internal_api_hub_audit_observability_and_webhook_deduplication(
     test_settings: MACQASSettings,
     memory_queue: InMemoryReviewQueue,
 ) -> None:
     audit_store = AuditStore()
-    audit_with_meta = _seed_sample_audit(with_meta_arbitration=True)
-    audit_without_meta = _seed_sample_audit(with_meta_arbitration=False)
-    audit_store.record_audit(audit_with_meta)
-    audit_store.record_audit(audit_without_meta)
+    audit_1 = _seed_sample_audit(audit_id="audit-meta-1", with_meta_arbitration=True, latency_seconds=18.4)
+    audit_2 = _seed_sample_audit(audit_id="audit-plain-2", with_meta_arbitration=False, latency_seconds=45.0)
+    audit_store.record_audit(audit_1)
+    audit_store.record_audit(audit_2)
 
-    app = create_app(
-        settings=test_settings,
-        queue=memory_queue,
-        audit_store=audit_store,
-    )
-
+    app = create_app(settings=test_settings, queue=memory_queue, audit_store=audit_store)
     payload = build_pr_webhook_payload(action="opened", pr_number=42)
     raw_body = json.dumps(payload).encode("utf-8")
+    wh_headers = {
+        "X-GitHub-Event": "pull_request",
+        "X-Hub-Signature-256": sign_github_payload(raw_body, TEST_WEBHOOK_SECRET),
+        "X-GitHub-Delivery": "deliv-idempotent-1",
+        "Content-Type": "application/json",
+    }
 
     async with app.router.lifespan_context(app):
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-            # Trigger a live webhook to verify the Hub webhook activity feed captures it.
-            wh_resp = await client.post(
-                "/webhooks/github",
-                content=raw_body,
-                headers={
-                    "X-GitHub-Event": "pull_request",
-                    "X-Hub-Signature-256": sign_github_payload(raw_body, TEST_WEBHOOK_SECRET),
-                    "X-GitHub-Delivery": "deliv-hub-1",
-                    "Content-Type": "application/json",
-                },
+            # First webhook enqueues; duplicate delivery_id is ignored (Ch. 3.2 idempotency).
+            first_wh = await client.post("/webhooks/github", content=raw_body, headers=wh_headers)
+            assert first_wh.status_code == 202
+            dup_wh = await client.post("/webhooks/github", content=raw_body, headers=wh_headers)
+            assert dup_wh.status_code == 200
+            assert dup_wh.json()["status"] == "ignored"
+            assert await memory_queue.size() == 1
+
+            # 1. GET /api/v1/dashboard/hub
+            hub_resp = await client.get("/api/v1/dashboard/hub", headers=_auth_headers())
+            assert hub_resp.status_code == 200
+            hub = hub_resp.json()
+            assert hub["webhook_listener"]["status"] == "online"
+            assert hub["concurrency"] == {"active": 0, "max": 50}
+            assert hub["latency"]["median_within_sla"] is True
+            assert hub["latency"]["p95_within_sla"] is True
+            assert hub["prs_analyzed_today"] == 2
+            assert len(hub["recent_prs"]) == 2
+            assert len(hub["webhook_feed"]) == 2
+
+            # 2. GET /api/v1/reviews/{review_id}/audit (CR_09: scrubbed, no raw diff/secret)
+            audit_resp = await client.get(
+                f"/api/v1/reviews/{audit_1.audit_id}/audit",
+                headers=_auth_headers(),
             )
-            assert wh_resp.status_code == 202
+            assert audit_resp.status_code == 200
+            audit_data = audit_resp.json()
+            assert audit_data["audit_id"] == "audit-meta-1"
+            assert audit_data["meta_arbitrations_triggered"] == 1
+            assert audit_data["decisions"][0]["arbitration"]["verdict"] == "accept"
+            serialized_audit = json.dumps(audit_data)
+            assert "ghp_secret1234567890abcd" not in serialized_audit
+            assert "raw_files" not in audit_data
+            assert "rendered_diff" not in audit_data
 
-            # Main Dashboard Hub HTML + Overview API
-            hub_html = await client.get("/dashboard")
-            assert hub_html.status_code == 200
-            assert "Within SLA (&lt;= 2 min)" in hub_html.text
-            assert "0 / 50" in hub_html.text
-            assert "acme/payments-api#42" in hub_html.text
+            missing_audit = await client.get("/api/v1/reviews/nonexistent/audit", headers=_auth_headers())
+            assert missing_audit.status_code == 404
 
-            overview = await client.get("/api/dashboard/overview")
-            assert overview.status_code == 200
-            ov_data = overview.json()
-            assert ov_data["metrics"]["latency_within_sla"] is True
-            assert ov_data["metrics"]["max_concurrent_reviews"] == 50
-            assert len(ov_data["recent_audits"]) == 2
-            assert len(ov_data["webhook_events"]) == 1
-            assert ov_data["webhook_events"][0]["status"] == "enqueued"
-
-            # Branch A: PR Audit Trail with Meta-Agent Arbitration panel
-            pr_meta_html = await client.get(f"/dashboard/pr/{audit_with_meta.audit_id}")
-            assert pr_meta_html.status_code == 200
-            assert "Debate Transcript Accordion" in pr_meta_html.text
-            assert "meta-agent-arbitration-panel" in pr_meta_html.text
-            assert "Meta-Agent: ACCEPT" in pr_meta_html.text
-
-            # Branch A: PR Audit Trail without Meta-Agent omits the conditional panel
-            pr_plain_html = await client.get(f"/dashboard/pr/{audit_without_meta.audit_id}")
-            assert pr_plain_html.status_code == 200
-            assert "meta-agent-arbitration-panel" not in pr_plain_html.text
-
-            # Branch A JSON API + 404 check
-            audit_json = await client.get(f"/api/dashboard/audits/{audit_with_meta.audit_id}")
-            assert audit_json.status_code == 200
-            assert audit_json.json()["meta_arbitrations_triggered"] == 1
-            missing = await client.get("/api/dashboard/audits/does-not-exist")
-            assert missing.status_code == 404
-
-            # Branch B: System Observability HTML + JSON API
-            obs_html = await client.get("/dashboard/observability")
-            assert obs_html.status_code == 200
-            assert "Token Budget Usage (CR_07 Cap: 100,000 Tokens)" in obs_html.text
-            obs_json = await client.get("/api/dashboard/observability")
-            assert obs_json.status_code == 200
-            assert obs_json.json()["total_reviews"] == 2
-            assert obs_json.json()["token_budget_limit"] == 100_000
+            # 3. GET /api/v1/observability (median <=2m, p95 <=5m, tokens vs 100k, agreement matrix & kappa)
+            obs_resp = await client.get("/api/v1/observability", headers=_auth_headers())
+            assert obs_resp.status_code == 200
+            obs = obs_resp.json()
+            assert obs["total_reviews"] == 2
+            assert obs["latency_sla_seconds"] == 120.0
+            assert obs["p95_latency_sla_seconds"] == 300.0
+            assert obs["p95_latency_within_sla"] is True
+            assert obs["token_budget_limit"] == 100_000
+            assert set(obs["agent_agreement_matrix"].keys()) == {
+                "security",
+                "performance",
+                "clean_code",
+            }
+            assert obs["agent_agreement_matrix"]["security"]["clean_code"] == 1.0
+            assert obs["cohens_kappa_target"] == 0.6
 
 
-async def test_dashboard_config_api_validates_updates_and_redacts_secrets(
+async def test_internal_consensus_config_validates_personas_and_blocks_secrets_cr06(
     test_settings: MACQASSettings,
     memory_queue: InMemoryReviewQueue,
 ) -> None:
@@ -243,15 +265,7 @@ async def test_dashboard_config_api_validates_updates_and_redacts_secrets(
     async with app.router.lifespan_context(app):
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-            # HTML view must never expose raw secrets
-            cfg_html = await client.get("/dashboard/config")
-            assert cfg_html.status_code == 200
-            assert "test-llm-key" not in cfg_html.text
-            assert "test-github-token" not in cfg_html.text
-            assert TEST_WEBHOOK_SECRET not in cfg_html.text
-
-            # GET config API must redact secrets and return defaults
-            cfg_get = await client.get("/api/dashboard/config")
+            cfg_get = await client.get("/api/v1/config/consensus", headers=_auth_headers())
             assert cfg_get.status_code == 200
             data = cfg_get.json()
             assert data["consensus_threshold"] == 0.7
@@ -259,14 +273,22 @@ async def test_dashboard_config_api_validates_updates_and_redacts_secrets(
             assert data["auto_post_threshold"] == 0.8
             assert data["human_review_threshold"] == 0.5
             assert data["max_debate_rounds"] == 3
+            assert data["llm_temperature"] == 0.0
+            assert data["llm_do_sample"] is False
+            assert set(data["agent_personas"].keys()) == {"security", "performance", "clean_code"}
             assert data["llm_api_key_configured"] is True
-            assert "test-llm-key" not in json.dumps(data)
-            assert "test-github-token" not in json.dumps(data)
-            assert TEST_WEBHOOK_SECRET not in json.dumps(data)
 
-            # Valid PUT update applies cleanly
+            # Secrets must NEVER appear in response JSON (CR_06).
+            dumped = json.dumps(data)
+            assert "test-llm-key" not in dumped
+            assert "test-github-token" not in dumped
+            assert TEST_WEBHOOK_SECRET not in dumped
+            assert INTERNAL_TOKEN not in dumped
+
+            # Valid update including agent persona tuning
             cfg_put = await client.put(
-                "/api/dashboard/config",
+                "/api/v1/config/consensus",
+                headers=_auth_headers(),
                 json={
                     "consensus_threshold": 0.75,
                     "similarity_threshold": 0.85,
@@ -276,6 +298,9 @@ async def test_dashboard_config_api_validates_updates_and_redacts_secrets(
                     "llm_model": "qwen2.5-coder:14b",
                     "llm_provider": "ollama",
                     "agent_weights": {"security": 1.6, "performance": 1.1, "clean_code": 0.9},
+                    "agent_personas": {
+                        "security": "Custom OWASP Top 10 / CWE Security Agent persona prompt."
+                    },
                 },
             )
             assert cfg_put.status_code == 200
@@ -284,20 +309,36 @@ async def test_dashboard_config_api_validates_updates_and_redacts_secrets(
             assert updated["max_debate_rounds"] == 2
             assert updated["llm_model"] == "qwen2.5-coder:14b"
             assert updated["llm_provider"] == "ollama"
-            assert updated["agent_weights"]["security"] == 1.6
+            assert updated["llm_temperature"] == 0.0
+            assert "Custom OWASP Top 10" in updated["agent_personas"]["security"]
 
-            # Invalid updates rejected with 422
-            bad_rounds = await client.put("/api/dashboard/config", json={"max_debate_rounds": 4})
-            assert bad_rounds.status_code == 422
-
-            bad_cutoffs = await client.put(
-                "/api/dashboard/config",
-                json={"human_review_threshold": 0.9, "auto_post_threshold": 0.8},
+            # Reject attempts to inject raw secrets (CR_06 — extra="forbid")
+            secret_attempt = await client.put(
+                "/api/v1/config/consensus",
+                headers=_auth_headers(),
+                json={"llm_api_key": "sk-should-be-rejected"},
             )
-            assert bad_cutoffs.status_code == 422
+            assert secret_attempt.status_code == 422
 
-            bad_weight = await client.put(
-                "/api/dashboard/config",
-                json={"agent_weights": {"security": 0.0}},
-            )
-            assert bad_weight.status_code == 422
+            # Reject invalid debate rounds / routing cutoffs / weights / temperature override
+            assert (
+                await client.put(
+                    "/api/v1/config/consensus",
+                    headers=_auth_headers(),
+                    json={"max_debate_rounds": 4},
+                )
+            ).status_code == 422
+            assert (
+                await client.put(
+                    "/api/v1/config/consensus",
+                    headers=_auth_headers(),
+                    json={"human_review_threshold": 0.9, "auto_post_threshold": 0.8},
+                )
+            ).status_code == 422
+            assert (
+                await client.put(
+                    "/api/v1/config/consensus",
+                    headers=_auth_headers(),
+                    json={"llm_temperature": 0.5},
+                )
+            ).status_code == 422
