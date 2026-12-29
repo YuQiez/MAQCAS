@@ -1,8 +1,8 @@
-"""Deterministic commercial AI API adapter enforcing temperature=0 and greedy decoding."""
+"""Deterministic LLM adapter supporting OpenAI-compatible cloud APIs and local Ollama endpoints."""
 
 from __future__ import annotations
 
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Literal, Protocol, runtime_checkable
 
 import httpx
 from pydantic import BaseModel, Field, field_validator
@@ -52,16 +52,18 @@ class DeterministicLLMClient(Protocol):
 
 
 class CommercialLLMClient:
-    """Async HTTPX adapter for OpenAI-compatible commercial AI chat completion APIs."""
+    """Async HTTPX adapter for OpenAI-compatible cloud APIs and local Ollama endpoints."""
 
     def __init__(
         self,
-        api_key: str,
+        api_key: str = "",
         api_base_url: str = "https://api.openai.com/v1",
         timeout_seconds: float = 60.0,
         http_client: httpx.AsyncClient | None = None,
+        provider: Literal["openai_compatible", "ollama"] = "openai_compatible",
     ) -> None:
         self._api_base_url = api_base_url.rstrip("/")
+        self._provider = provider
         self._owns_client = http_client is None
         headers = {
             "Content-Type": "application/json",
@@ -74,10 +76,34 @@ class CommercialLLMClient:
             timeout=httpx.Timeout(timeout_seconds),
         )
 
+    @property
+    def provider(self) -> Literal["openai_compatible", "ollama"]:
+        return self._provider
+
     def build_payload(self, request: DeterministicLLMRequest) -> dict[str, Any]:
-        """Construct a strictly deterministic OpenAI-compatible request payload."""
+        """Construct a strictly deterministic request payload for cloud APIs or Ollama."""
         if request.temperature != 0.0 or request.do_sample:
             raise ValueError("CommercialLLMClient requires temperature=0.0 and do_sample=False.")
+
+        messages = [
+            {"role": "system", "content": request.system_prompt},
+            {"role": "user", "content": request.user_prompt},
+        ]
+
+        if self._provider == "ollama":
+            return {
+                "model": request.model,
+                "stream": False,
+                "format": "json",
+                "messages": messages,
+                "options": {
+                    "temperature": 0.0,
+                    "top_p": request.top_p,
+                    "seed": request.seed,
+                    "num_predict": request.max_output_tokens,
+                },
+            }
+
         return {
             "model": request.model,
             "temperature": 0.0,
@@ -85,18 +111,25 @@ class CommercialLLMClient:
             "seed": request.seed,
             "max_tokens": request.max_output_tokens,
             "response_format": {"type": "json_object"},
-            "messages": [
-                {"role": "system", "content": request.system_prompt},
-                {"role": "user", "content": request.user_prompt},
-            ],
+            "messages": messages,
         }
 
     async def complete_json(self, request: DeterministicLLMRequest) -> DeterministicLLMResponse:
         payload = self.build_payload(request)
-        response = await self._client.post("/chat/completions", json=payload)
+        endpoint = "/api/chat" if self._provider == "ollama" else "/chat/completions"
+        response = await self._client.post(endpoint, json=payload)
         response.raise_for_status()
         data = response.json()
 
+        if self._provider == "ollama":
+            return self._parse_ollama_response(data, request.model)
+        return self._parse_openai_response(data, request.model)
+
+    @staticmethod
+    def _parse_openai_response(
+        data: dict[str, Any],
+        default_model: str,
+    ) -> DeterministicLLMResponse:
         choices = data.get("choices") or []
         if not choices or not isinstance(choices[0], dict):
             raise ValueError("LLM response contained no choices.")
@@ -108,10 +141,30 @@ class CommercialLLMClient:
         usage = data.get("usage") or {}
         return DeterministicLLMResponse(
             content=content,
-            model=str(data.get("model") or request.model),
+            model=str(data.get("model") or default_model),
             prompt_tokens=int(usage.get("prompt_tokens", 0) or 0),
             completion_tokens=int(usage.get("completion_tokens", 0) or 0),
             total_tokens=int(usage.get("total_tokens", 0) or 0),
+        )
+
+    @staticmethod
+    def _parse_ollama_response(
+        data: dict[str, Any],
+        default_model: str,
+    ) -> DeterministicLLMResponse:
+        message = data.get("message") or {}
+        content = message.get("content")
+        if not isinstance(content, str) or not content.strip():
+            raise ValueError("Ollama LLM response contained empty message content.")
+
+        prompt_tokens = int(data.get("prompt_eval_count", 0) or 0)
+        completion_tokens = int(data.get("eval_count", 0) or 0)
+        return DeterministicLLMResponse(
+            content=content,
+            model=str(data.get("model") or default_model),
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            total_tokens=prompt_tokens + completion_tokens,
         )
 
     async def close(self) -> None:

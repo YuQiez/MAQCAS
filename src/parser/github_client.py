@@ -36,6 +36,18 @@ class GitHubClientProtocol(Protocol):
         """Post a comment on a Pull Request via the GitHub Issues Comments API."""
         ...
 
+    async def post_pr_review(
+        self,
+        repo_full_name: str,
+        pr_number: int,
+        commit_id: str,
+        body: str,
+        comments: list[dict[str, Any]],
+        event: str = "COMMENT",
+    ) -> dict[str, Any]:
+        """Post a Pull Request review containing a summary body and inline line comments."""
+        ...
+
     async def close(self) -> None:
         """Close the underlying HTTP transport."""
         ...
@@ -128,6 +140,30 @@ class GitHubRestClient:
         response.raise_for_status()
         data = response.json()
         return data if isinstance(data, dict) else {"status": "posted"}
+
+    async def post_pr_review(
+        self,
+        repo_full_name: str,
+        pr_number: int,
+        commit_id: str,
+        body: str,
+        comments: list[dict[str, Any]],
+        event: str = "COMMENT",
+    ) -> dict[str, Any]:
+        """Post a Pull Request review with inline diff comments (`pull_requests:write`)."""
+        payload: dict[str, Any] = {
+            "commit_id": commit_id,
+            "body": body,
+            "event": event,
+            "comments": comments,
+        }
+        response = await self._client.post(
+            f"/repos/{repo_full_name}/pulls/{pr_number}/reviews",
+            json=payload,
+        )
+        response.raise_for_status()
+        data = response.json()
+        return data if isinstance(data, dict) else {"status": "reviewed"}
 
     async def close(self) -> None:
         if self._owns_client:

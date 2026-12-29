@@ -8,7 +8,9 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 
+from src.agents.clean_code_agent import CleanCodeAgent
 from src.agents.llm_client import CommercialLLMClient
+from src.agents.performance_agent import PerformanceAgent
 from src.agents.security_agent import SecurityAgent
 from src.config.settings import MACQASSettings, get_settings
 from src.fulfillment.commenter import GitHubCommenter
@@ -49,13 +51,18 @@ def create_app(
                 api_key=resolved_settings.llm_api_key.get_secret_value(),
                 api_base_url=resolved_settings.llm_api_base_url,
                 timeout_seconds=resolved_settings.llm_timeout_seconds,
+                provider=resolved_settings.llm_provider,
             )
-            agent = SecurityAgent(llm_client=llm_client, settings=resolved_settings)
+            security_agent = SecurityAgent(llm_client=llm_client, settings=resolved_settings)
+            performance_agent = PerformanceAgent(llm_client=llm_client, settings=resolved_settings)
+            clean_code_agent = CleanCodeAgent(llm_client=llm_client, settings=resolved_settings)
             commenter = GitHubCommenter(github_client=github_client)
             active_orchestrator = ReviewOrchestrator(
                 settings=resolved_settings,
                 github_client=github_client,
-                security_agent=agent,
+                security_agent=security_agent,
+                performance_agent=performance_agent,
+                clean_code_agent=clean_code_agent,
                 commenter=commenter,
             )
 
@@ -83,8 +90,8 @@ def create_app(
 
     application = FastAPI(
         title=resolved_settings.app_name,
-        version="0.1.0",
-        description="Multi-Agent Code Quality Assurance System (Iteration 1 - Basic Reviewer MVP)",
+        version="0.2.0",
+        description="Multi-Agent Code Quality Assurance System (Iteration 2 - Multi-Agent Team)",
         lifespan=lifespan,
     )
 
@@ -100,6 +107,7 @@ def create_app(
             "service": resolved_settings.app_name,
             "token_budget": resolved_settings.token_budget,
             "max_concurrent_reviews": resolved_settings.max_concurrent_reviews,
+            "agents": ["security", "performance", "clean_code"],
         }
 
     return application

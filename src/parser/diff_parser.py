@@ -95,6 +95,7 @@ def parse_unified_patch(patch: str | None) -> list[NormalizedHunk]:
     current_meta: dict[str, int] | None = None
     current_lines: list[str] = []
     current_added: list[int] = []
+    current_right_side: list[int] = []
     new_line_cursor = 0
 
     def _flush() -> None:
@@ -111,6 +112,7 @@ def parse_unified_patch(patch: str | None) -> list[NormalizedHunk]:
                 new_start=current_meta["new_start"],
                 new_lines=current_meta["new_lines"],
                 added_line_numbers=list(current_added),
+                right_side_line_numbers=list(current_right_side),
                 changed_line_ranges=ranges,
                 patch_text="\n".join(current_lines),
             )
@@ -132,6 +134,7 @@ def parse_unified_patch(patch: str | None) -> list[NormalizedHunk]:
             }
             current_lines = [raw_line]
             current_added = []
+            current_right_side = []
             new_line_cursor = new_start
             continue
 
@@ -140,6 +143,7 @@ def parse_unified_patch(patch: str | None) -> list[NormalizedHunk]:
 
         if raw_line.startswith("+") and not raw_line.startswith("+++"):
             current_added.append(new_line_cursor)
+            current_right_side.append(new_line_cursor)
             current_lines.append(f"L{new_line_cursor}: {raw_line}")
             new_line_cursor += 1
         elif raw_line.startswith("-") and not raw_line.startswith("---"):
@@ -147,6 +151,7 @@ def parse_unified_patch(patch: str | None) -> list[NormalizedHunk]:
         elif raw_line.startswith("\\"):
             current_lines.append(raw_line)
         else:
+            current_right_side.append(new_line_cursor)
             current_lines.append(f"L{new_line_cursor}: {raw_line}")
             new_line_cursor += 1
 

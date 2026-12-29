@@ -2,16 +2,11 @@
 
 from __future__ import annotations
 
-import json
-import re
+from typing import Any, ClassVar
 
-from src.agents.llm_client import DeterministicLLMClient, DeterministicLLMRequest
-from src.agents.schemas import SecurityReviewResult
-from src.config.settings import MACQASSettings
-from src.parser.diff_parser import estimate_tokens
+from src.agents.base import BaseAgent
+from src.agents.schemas import AgentReviewResult, AgentRole, SecurityReviewResult
 from src.parser.models import ParsedPRContext
-
-CODE_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
 
 SECURITY_AGENT_SYSTEM_PROMPT = """\
 You are the MACQAS Security Agent, a deterministic static code security reviewer analyzing GitHub Pull Request diffs.
@@ -27,7 +22,7 @@ Ground every finding strictly in the OWASP Top 10 (2021) and CWE taxonomy:
 - A09:2021 Security Logging and Monitoring Failures (e.g., CWE-532 Sensitive Information in Logs)
 - A10:2021 Server-Side Request Forgery (e.g., CWE-918 SSRF)
 
-Strict Review Rules:
+Strict Review Rules (Conservatism Rubric):
 1. Analyze ONLY the supplied PR diff and AST scope annotations. Never speculate about unseen files.
 2. Report only concrete, evidence-backed security issues introduced or exposed by the diff.
 3. Every finding MUST include exact `file`, `line_range` (`start` and `end`, 1-based inclusive from the `L<num>:` annotations), `severity` (`critical`, `high`, `medium`, `low`, or `info`), `confidence` (float 0.0 to 1.0), `cwe_id`, `owasp_category`, `evidence`, and `remediation`.
@@ -52,48 +47,48 @@ Strict Review Rules:
 """
 
 
-def _extract_json_text(raw_content: str) -> str:
-    """Strip optional Markdown JSON code fences before strict JSON decoding."""
-    stripped = raw_content.strip()
-    if stripped.startswith("```"):
-        stripped = CODE_FENCE_RE.sub("", stripped).strip()
-    return stripped
+def _normalize_security_payload(parsed_json: dict[str, Any]) -> dict[str, Any]:
+    """Accept either Iteration 1 (`finding`/`file`/`line_range`) or Iteration 2 (`claim`/`file_path`/`line_start`/`line_end`) finding keys."""
+    normalized_payload = dict(parsed_json)
+    raw_findings = normalized_payload.get("findings")
+    if not isinstance(raw_findings, list):
+        return normalized_payload
+
+    normalized_findings: list[Any] = []
+    for item in raw_findings:
+        if not isinstance(item, dict):
+            normalized_findings.append(item)
+            continue
+        entry = dict(item)
+        if "finding" not in entry and "claim" in entry:
+            entry["finding"] = entry["claim"]
+        if "file" not in entry and "file_path" in entry:
+            entry["file"] = entry["file_path"]
+        if "line_range" not in entry and "line_start" in entry and "line_end" in entry:
+            entry["line_range"] = {
+                "start": entry["line_start"],
+                "end": entry["line_end"],
+            }
+        normalized_findings.append(entry)
+
+    normalized_payload["findings"] = normalized_findings
+    return normalized_payload
 
 
-class SecurityAgent:
+class SecurityAgent(BaseAgent[SecurityReviewResult]):
     """Deterministic OWASP/CWE Security Agent for PR diffs."""
 
-    def __init__(
-        self,
-        llm_client: DeterministicLLMClient,
-        settings: MACQASSettings,
-    ) -> None:
-        self._llm_client = llm_client
-        self._settings = settings
+    agent_role: ClassVar[AgentRole] = AgentRole.SECURITY
 
     @property
     def system_prompt(self) -> str:
         return SECURITY_AGENT_SYSTEM_PROMPT
 
-    def build_user_prompt(self, context: ParsedPRContext) -> str:
-        """Assemble the deterministic user prompt from normalized PR diff context."""
-        truncation_notice = (
-            "YES (diff was deterministically truncated to respect the token budget cap)"
-            if context.budget_report.truncated
-            else "NO"
-        )
-        return (
-            f"Repository: {context.repo_full_name}\n"
-            f"Pull Request: #{context.pr_number}\n"
-            f"Head SHA: {context.head_sha}\n"
-            f"Files Included: {len(context.budget_report.included_files)}\n"
-            f"Files Omitted: {len(context.budget_report.omitted_files)}\n"
-            f"Budget Truncated: {truncation_notice}\n\n"
-            "Normalized Diff:\n"
-            f"{context.rendered_diff or '[No reviewable text diff in this pull request]'}"
-        )
-
-    async def analyze(self, context: ParsedPRContext) -> SecurityReviewResult:
+    async def analyze(
+        self,
+        context: ParsedPRContext,
+        token_budget_override: int | None = None,
+    ) -> SecurityReviewResult:
         """Run deterministic security analysis on `context` and validate structured output."""
         if not context.rendered_diff.strip():
             return SecurityReviewResult(
@@ -105,36 +100,13 @@ class SecurityAgent:
                 truncated=context.budget_report.truncated,
             )
 
-        user_prompt = self.build_user_prompt(context)
-        estimated_total = (
-            estimate_tokens(self.system_prompt)
-            + estimate_tokens(user_prompt)
-            + self._settings.llm_max_output_tokens
+        parsed_json, response, estimated_total = await self._invoke_deterministic_json(
+            context=context,
+            token_budget_override=token_budget_override,
         )
-        if estimated_total > self._settings.token_budget:
-            raise ValueError(
-                f"Estimated review tokens ({estimated_total}) exceed configured token budget "
-                f"({self._settings.token_budget})."
-            )
 
-        request = DeterministicLLMRequest(
-            system_prompt=self.system_prompt,
-            user_prompt=user_prompt,
-            model=self._settings.llm_model,
-            temperature=self._settings.llm_temperature,
-            top_p=self._settings.llm_top_p,
-            do_sample=self._settings.llm_do_sample,
-            seed=self._settings.llm_seed,
-            max_output_tokens=self._settings.llm_max_output_tokens,
-        )
-        response = await self._llm_client.complete_json(request)
-
-        try:
-            parsed_json = json.loads(_extract_json_text(response.content))
-        except json.JSONDecodeError as exc:
-            raise ValueError("Security Agent received non-JSON output from LLM.") from exc
-
-        result = SecurityReviewResult.model_validate(parsed_json)
+        normalized_payload = _normalize_security_payload(parsed_json)
+        result = SecurityReviewResult.model_validate(normalized_payload)
         result.findings = result.sorted_findings()
         result.model_used = response.model or self._settings.llm_model
         result.deterministic_seed = self._settings.llm_seed
@@ -143,3 +115,15 @@ class SecurityAgent:
         )
         result.truncated = context.budget_report.truncated
         return result
+
+    async def analyze_as_agent_result(
+        self,
+        context: ParsedPRContext,
+        token_budget_override: int | None = None,
+    ) -> AgentReviewResult:
+        """Run security analysis and return the unified Iteration 2 `AgentReviewResult`."""
+        sec_result = await self.analyze(
+            context=context,
+            token_budget_override=token_budget_override,
+        )
+        return sec_result.to_agent_review_result()

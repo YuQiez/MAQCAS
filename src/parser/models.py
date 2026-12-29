@@ -13,6 +13,7 @@ class NormalizedHunk(BaseModel):
     new_start: int = Field(..., ge=0)
     new_lines: int = Field(..., ge=0)
     added_line_numbers: list[int] = Field(default_factory=list)
+    right_side_line_numbers: list[int] = Field(default_factory=list)
     changed_line_ranges: list[tuple[int, int]] = Field(default_factory=list)
     enclosing_symbols: list[str] = Field(default_factory=list)
     patch_text: str = Field(default="")
@@ -53,6 +54,35 @@ class ParsedPRContext(BaseModel):
     rendered_diff: str = Field(default="")
     budget_report: TokenBudgetReport
 
+    def resolve_inline_line_range(
+        self,
+        file_path: str,
+        line_start: int,
+        line_end: int,
+    ) -> tuple[int, int] | None:
+        """Map `(line_start, line_end)` to valid right-side diff lines within a single hunk.
+
+        Returns `(start, end)` if the finding can be anchored as a GitHub inline review comment,
+        or `None` if the lines are outside every parsed diff hunk for `file_path`.
+        """
+        normalized_target = file_path.lstrip("./")
+        for file_diff in self.files:
+            if file_diff.filename.lstrip("./") != normalized_target:
+                continue
+            for hunk in file_diff.hunks:
+                valid_lines = hunk.right_side_line_numbers or hunk.added_line_numbers
+                if not valid_lines:
+                    continue
+                valid_set = set(valid_lines)
+                if line_end in valid_set:
+                    if line_start < line_end and line_start in valid_set:
+                        return (line_start, line_end)
+                    return (line_end, line_end)
+                overlapping = [ln for ln in valid_lines if line_start <= ln <= line_end]
+                if overlapping:
+                    return (min(overlapping), max(overlapping))
+        return None
+
     def wipe(self) -> None:
         """Clear all transient PR diff text and file artifacts from memory (CR_09)."""
         for file_diff in self.files:
@@ -60,6 +90,7 @@ class ParsedPRContext(BaseModel):
             for hunk in file_diff.hunks:
                 hunk.patch_text = ""
                 hunk.added_line_numbers.clear()
+                hunk.right_side_line_numbers.clear()
                 hunk.changed_line_ranges.clear()
                 hunk.enclosing_symbols.clear()
             file_diff.hunks.clear()

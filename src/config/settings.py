@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from functools import lru_cache
+from typing import Literal
 
 from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -26,10 +27,14 @@ class MACQASSettings(BaseSettings):
     environment: str = Field(default="development", description="Runtime environment.")
     log_level: str = Field(default="INFO", description="Logging verbosity level.")
 
-    # Commercial AI API & Deterministic Inference
+    # Commercial AI API & Deterministic Inference (Cloud OpenAI-compatible or local Ollama)
+    llm_provider: Literal["openai_compatible", "ollama"] = Field(
+        default="openai_compatible",
+        description="LLM transport protocol: 'openai_compatible' (cloud or Ollama /v1) or native 'ollama' (/api/chat).",
+    )
     llm_api_base_url: str = Field(
         default="https://api.openai.com/v1",
-        description="Base URL for OpenAI-compatible commercial AI API.",
+        description="Base URL for OpenAI-compatible commercial AI API or local Ollama endpoint.",
     )
     llm_api_key: SecretStr = Field(
         default=SecretStr(""),
