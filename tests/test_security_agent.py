@@ -199,3 +199,78 @@ async def test_commercial_llm_client_sends_deterministic_payload() -> None:
     assert captured_body["seed"] == 42
     assert captured_body["response_format"] == {"type": "json_object"}
     assert response.total_tokens == 120
+
+
+async def test_security_agent_retries_deterministically_on_echoed_or_truncated_code_json(
+    test_settings: MACQASSettings,
+) -> None:
+    """Reproduce local LLM echoing diff templates (`CLEAN_CODE_TEMPLATES`) and verify deterministic recovery."""
+
+    class _EchoThenValidLLM:
+        def __init__(self) -> None:
+            self.requests: list[DeterministicLLMRequest] = []
+
+        async def complete_json(self, request: DeterministicLLMRequest):
+            from src.agents.llm_client import DeterministicLLMResponse
+
+            self.requests.append(request)
+            if len(self.requests) == 1:
+                return DeterministicLLMResponse(
+                    content=(
+                        '```json\n{ "CLEAN_CODE_TEMPLATES": [ { "id": "bare_except", '
+                        '"title": "Add config parser wrapper (bare except swallowing errors)", "code": "try:'
+                    ),
+                    model=request.model,
+                    prompt_tokens=400,
+                    completion_tokens=2048,
+                    total_tokens=2448,
+                    finish_reason="length",
+                )
+            return DeterministicLLMResponse(
+                content=json.dumps(
+                    {
+                        "summary": "No concrete OWASP vulnerabilities introduced.",
+                        "findings": [],
+                    }
+                ),
+                model=request.model,
+                prompt_tokens=300,
+                completion_tokens=30,
+                total_tokens=330,
+                finish_reason="stop",
+            )
+
+        async def close(self) -> None:
+            return None
+
+    llm = _EchoThenValidLLM()
+    agent = SecurityAgent(llm_client=llm, settings=test_settings)
+    context = normalize_and_budget_pr_files(
+        repo_full_name="acme/payments-api",
+        pr_number=42,
+        head_sha="abcdef1234567",
+        raw_files=[
+            {
+                "filename": "scripts/generate_fault_injected_bigcodebench.py",
+                "status": "added",
+                "patch": "@@ -0,0 +1,3 @@\n+CLEAN_CODE_TEMPLATES = [\n+    {\"id\": \"bare_except\"}\n+]\n",
+            },
+            {
+                "filename": "src/app.py",
+                "status": "modified",
+                "patch": SAMPLE_VULNERABLE_PATCH,
+            },
+        ],
+    )
+    # App source under src/ must be prioritized ahead of scripts/
+    assert context.budget_report.included_files[0] == "src/app.py"
+
+    result = await agent.analyze(context)
+
+    assert len(llm.requests) == 2
+    # CR_03: both calls strictly deterministic
+    assert all(r.temperature == 0.0 and not r.do_sample and r.seed == 42 for r in llm.requests)
+    assert "Do NOT echo" in llm.requests[0].user_prompt
+    assert "STRICT FORMAT CORRECTION" in llm.requests[1].user_prompt
+    assert result.findings == []
+    assert "No concrete OWASP" in result.summary
