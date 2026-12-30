@@ -237,16 +237,17 @@ def _truncate_text_to_tokens(text: str, max_tokens: int) -> str:
 
 
 def _file_priority_key(entry: dict[str, Any]) -> tuple[int, str]:
-    """Prioritize high-risk executable Python source files ahead of tests/docs/config (Ch. 3.2)."""
+    """Prioritize high-risk executable Python source files ahead of scripts/tests/docs/config (Ch. 3.2)."""
     filename = str(entry.get("filename", "")).strip()
     lower = filename.lower()
     is_test = lower.startswith("tests/") or "/tests/" in lower or PurePosixPath(lower).name.startswith("test_")
+    is_aux = lower.startswith(("scripts/", "eval/", "benchmarks/", "examples/", "fixtures/"))
     lang = detect_language(filename)
-    if lang == "python" and not is_test:
+    if lang == "python" and not is_test and not is_aux:
         tier = 0
-    elif lang in ("sql", "shell", "dockerfile", "terraform", "javascript", "typescript", "php", "go", "java"):
+    elif lang in ("sql", "shell", "dockerfile", "terraform", "javascript", "typescript", "php", "go", "java") and not is_aux:
         tier = 1
-    elif lang == "python" and is_test:
+    elif lang == "python" and (is_test or is_aux):
         tier = 2
     else:
         tier = 3

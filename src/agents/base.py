@@ -78,9 +78,10 @@ def _repair_truncated_json_object(text: str) -> dict[str, Any] | None:
     for base in (closed_fragment, trimmed, trimmed_no_dangling_key, trimmed_no_key_only):
         attempts.append(TRAILING_COMMA_RE.sub(r"\1", base + closing))
 
-    # Strategy 2: Roll back to the last complete `}` inside a truncated list (`findings` or `responses`).
+    # Strategy 2: Roll back to earlier complete `}` boundaries inside a truncated list.
     last_obj_end = fragment.rfind("}")
-    while last_obj_end > 0:
+    rollback_checks = 0
+    while last_obj_end > 0 and rollback_checks < 12:
         prefix = fragment[: last_obj_end + 1]
         # Recompute remaining open stack for this prefix
         p_in_str = False
@@ -102,8 +103,9 @@ def _repair_truncated_json_object(text: str) -> dict[str, Any] | None:
             elif ch in "}]" and p_stack and p_stack[-1] == ch:
                 p_stack.pop()
         if not p_in_str:
-            attempts.append(TRAILING_COMMA_RE.sub(r"\1", prefix + "".join(reversed(p_stack))))
-            break
+            candidate = TRAILING_COMMA_RE.sub(r"\1", prefix + "".join(reversed(p_stack)))
+            attempts.append(candidate)
+            rollback_checks += 1
         last_obj_end = fragment.rfind("}", 0, last_obj_end)
 
     for candidate in attempts:
@@ -202,6 +204,31 @@ class BaseAgent(ABC, Generic[TResult]):
         """Estimate non-diff tokens needed for this agent's system prompt, metadata, and response."""
         return estimate_tokens(self.system_prompt) + 256 + self._settings.llm_max_output_tokens
 
+    def _schema_reminder(self) -> str:
+        """Compact tail reminder so large diffs never push schema instructions out of attention."""
+        role_label = self.agent_role.value.replace("_", " ").title()
+        if self.agent_role == AgentRole.SECURITY:
+            skeleton = (
+                '{"summary": "<1-sentence overview>", "findings": [{"finding": "...", '
+                '"file": "path/to/file.py", "line_range": {"start": 10, "end": 12}, '
+                '"severity": "critical|high|medium|low|info", "confidence": 0.9, '
+                '"cwe_id": "CWE-89", "owasp_category": "A03:2021-Injection", '
+                '"evidence": "...", "remediation": "..."}]}'
+            )
+        else:
+            skeleton = (
+                '{"summary": "<1-sentence overview>", "findings": [{"claim": "...", '
+                '"file_path": "path/to/file.py", "line_start": 10, "line_end": 12, '
+                '"severity": "critical|high|medium|low|info", "confidence": 0.9, '
+                '"evidence": "...", "remediation": "...", "rule_id": "..."}]}'
+            )
+        return (
+            f"IMPORTANT ({role_label} Agent): Do NOT echo, transcribe, or convert code/data structures "
+            "from the diff into JSON. Keep reasoning brief (1-2 sentences max per claim) and return ONLY "
+            'a single compact valid JSON object matching this exact schema (use "findings": [] if clean):\n'
+            f"{skeleton}"
+        )
+
     def build_user_prompt(self, context: ParsedPRContext) -> str:
         """Assemble the deterministic user prompt from normalized PR diff and optional repo profile."""
         truncation_notice = (
@@ -224,7 +251,31 @@ class BaseAgent(ABC, Generic[TResult]):
             f"{repo_profile_block}"
             "Normalized Diff (cite exact L<num>: added/modified lines only):\n"
             f"{context.rendered_diff or '[No reviewable text diff in this pull request]'}\n\n"
-            "Keep reasoning brief (1-2 sentences max per claim) and return ONLY a single compact valid JSON object matching the required schema."
+            f"{self._schema_reminder()}"
+        )
+
+    @staticmethod
+    def _compact_prompt_for_retry(
+        user_prompt: str,
+        expected_keys: tuple[str, ...],
+        max_chars: int = 8_000,
+    ) -> str:
+        """Trim oversized prompts on deterministic retry so local models retain system instructions."""
+        trimmed = user_prompt
+        if len(trimmed) > max_chars:
+            head_len = max_chars - 1_200
+            trimmed = (
+                trimmed[:head_len]
+                + "\n... [DIFF COMPACTED ON RETRY TO PRESERVE MODEL CONTEXT WINDOW] ...\n"
+                + trimmed[-1_000:]
+            )
+        keys_str = ", ".join(f'"{k}"' for k in expected_keys)
+        return (
+            f"{trimmed}\n\n"
+            "STRICT FORMAT CORRECTION: Your previous response was non-JSON or echoed diff content "
+            "instead of the review schema. Do NOT copy code/data templates from the diff. "
+            f"Return ONLY one compact valid JSON object with top-level keys {keys_str} "
+            "(use an empty list if no concrete defects exist)."
         )
 
     async def _invoke_deterministic_prompt(
@@ -233,6 +284,7 @@ class BaseAgent(ABC, Generic[TResult]):
         user_prompt: str,
         token_budget_override: int | None = None,
         max_output_tokens_override: int | None = None,
+        expected_keys: tuple[str, ...] = ("summary", "findings"),
     ) -> tuple[dict[str, Any], DeterministicLLMResponse, int]:
         """Validate token budget, invoke deterministic LLM, and strictly parse a JSON object."""
         max_out = (
@@ -270,6 +322,44 @@ class BaseAgent(ABC, Generic[TResult]):
 
         extracted = extract_json_text(response.content)
         parsed_json = _try_parse_json_object(extracted)
+        off_schema = (
+            parsed_json is not None
+            and bool(expected_keys)
+            and not any(k in parsed_json for k in expected_keys)
+        )
+
+        # Deterministic single-retry recovery (CR_03: temperature=0, same seed) when a local
+        # model returns truncated/non-JSON output or echoes diff structures instead of the schema.
+        if parsed_json is None or off_schema:
+            preview = response.content[:180].replace("\n", " ")
+            logger.warning(
+                "%s received %s LLM output (len=%d, preview=%r); retrying once deterministically with compacted prompt.",
+                self.__class__.__name__,
+                "off-schema" if off_schema else "non-JSON",
+                len(response.content),
+                preview,
+            )
+            retry_prompt = self._compact_prompt_for_retry(
+                user_prompt=user_prompt,
+                expected_keys=expected_keys,
+            )
+            retry_est = estimate_tokens(system_prompt) + estimate_tokens(retry_prompt) + max_out
+            if retry_est <= effective_budget:
+                retry_req = request.model_copy(update={"user_prompt": retry_prompt})
+                retry_response = await self._llm_client.complete_json(retry_req)
+                retry_extracted = extract_json_text(retry_response.content)
+                retry_parsed = _try_parse_json_object(retry_extracted)
+                retry_off_schema = (
+                    retry_parsed is not None
+                    and bool(expected_keys)
+                    and not any(k in retry_parsed for k in expected_keys)
+                )
+                if retry_parsed is not None and not retry_off_schema:
+                    return retry_parsed, retry_response, retry_est
+                response = retry_response
+                parsed_json = retry_parsed
+                off_schema = retry_off_schema
+
         if parsed_json is None:
             preview = response.content[:180].replace("\n", " ")
             logger.warning(
@@ -281,6 +371,13 @@ class BaseAgent(ABC, Generic[TResult]):
             raise ValueError(
                 f"{self.__class__.__name__} received non-JSON output from LLM "
                 f"(len={len(response.content)}, preview={preview!r})."
+            )
+
+        if off_schema:
+            preview = response.content[:180].replace("\n", " ")
+            raise ValueError(
+                f"{self.__class__.__name__} received off-schema JSON output from LLM "
+                f"(keys={list(parsed_json.keys())[:6]}, preview={preview!r})."
             )
 
         if not isinstance(parsed_json, dict):
@@ -352,7 +449,10 @@ class BaseAgent(ABC, Generic[TResult]):
             "Peer Claims to Cross-Examine:\n"
             f"{json.dumps(serialized_claims, indent=2)}\n\n"
             "Normalized Diff:\n"
-            f"{context.rendered_diff}"
+            f"{context.rendered_diff}\n\n"
+            "IMPORTANT: Do NOT echo diff code. Output ONLY one compact valid JSON object with keys "
+            '{"responses": [{"claim_id": "...", "stance": "corroborate|rebut|refine|abstain", '
+            '"adjusted_confidence": 0.9, "rationale": "...", "counter_evidence": ""}], "new_claims": []}.'
         )
 
     async def cross_examine(
@@ -377,6 +477,7 @@ class BaseAgent(ABC, Generic[TResult]):
             user_prompt=user_prompt,
             token_budget_override=token_budget_override,
             max_output_tokens_override=1024,
+            expected_keys=("responses", "new_claims"),
         )
 
         valid_claim_ids = {claim.claim_id for claim in peer_claims if claim.claim_id}
