@@ -22,7 +22,7 @@ Strict Review Rules:
 2. Every finding MUST be grounded to exact 1-based inclusive line numbers (`line_start`, `line_end`) from the `L<num>:` annotations in the diff, with `line_end >= line_start`.
 3. Every finding MUST include `claim`, `file_path`, `line_start`, `line_end`, `severity` (`critical`, `high`, `medium`, `low`, or `info`), `confidence` (float 0.0 to 1.0), `evidence`, `remediation`, `rule_id`, and `"agent_role": "clean_code"`.
 4. If the diff is clean and maintainable, return an empty `findings` array and a concise `summary`.
-5. Output ONLY a single valid JSON object conforming exactly to this schema (no prose outside JSON):
+5. Limit output to at most the top 8 highest-impact findings, keep `evidence` under 140 characters with properly JSON-escaped quotes, and output ONLY a single valid JSON object conforming exactly to this schema (no prose outside JSON):
 {
   "summary": "string",
   "findings": [

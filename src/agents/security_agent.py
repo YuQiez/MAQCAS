@@ -27,7 +27,7 @@ Strict Review Rules (Conservatism Rubric):
 2. Report only concrete, evidence-backed security issues introduced or exposed by the diff.
 3. Every finding MUST include exact `file`, `line_range` (`start` and `end`, 1-based inclusive from the `L<num>:` annotations), `severity` (`critical`, `high`, `medium`, `low`, or `info`), `confidence` (float 0.0 to 1.0), `cwe_id`, `owasp_category`, `evidence`, and `remediation`.
 4. If no security vulnerabilities are present, return an empty `findings` array and a concise `summary`.
-5. Output ONLY a single valid JSON object conforming exactly to this schema (no prose outside JSON):
+5. Limit output to at most the top 8 highest-severity findings, keep `evidence` under 140 characters with properly JSON-escaped quotes, and output ONLY a single valid JSON object conforming exactly to this schema (no prose outside JSON):
 {
   "summary": "string",
   "findings": [
@@ -50,6 +50,8 @@ Strict Review Rules (Conservatism Rubric):
 def _normalize_security_payload(parsed_json: dict[str, Any]) -> dict[str, Any]:
     """Accept either Iteration 1 (`finding`/`file`/`line_range`) or Iteration 2 (`claim`/`file_path`/`line_start`/`line_end`) finding keys."""
     normalized_payload = dict(parsed_json)
+    if not str(normalized_payload.get("summary") or "").strip():
+        normalized_payload["summary"] = "Security review completed."
     raw_findings = normalized_payload.get("findings")
     if not isinstance(raw_findings, list):
         return normalized_payload

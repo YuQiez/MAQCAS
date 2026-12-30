@@ -13,6 +13,13 @@ from src.parser.models import (
     PullRequestFileDiff,
     TokenBudgetReport,
 )
+from src.parser.repo_context import (
+    RepositoryContextProfile,
+    RepositoryContextStore,
+    extract_dependencies_from_pyproject,
+    extract_dependencies_from_requirements,
+    initialize_repository_profile,
+)
 
 __all__ = [
     "GitHubClientProtocol",
@@ -20,9 +27,14 @@ __all__ = [
     "NormalizedHunk",
     "ParsedPRContext",
     "PullRequestFileDiff",
+    "RepositoryContextProfile",
+    "RepositoryContextStore",
     "TokenBudgetReport",
     "estimate_tokens",
+    "extract_dependencies_from_pyproject",
+    "extract_dependencies_from_requirements",
     "extract_python_enclosing_symbols",
+    "initialize_repository_profile",
     "normalize_and_budget_pr_files",
     "parse_unified_patch",
 ]

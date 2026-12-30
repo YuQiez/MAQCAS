@@ -52,6 +52,7 @@ class ParsedPRContext(BaseModel):
     head_sha: str
     files: list[PullRequestFileDiff] = Field(default_factory=list)
     rendered_diff: str = Field(default="")
+    repo_context_summary: str = Field(default="")
     budget_report: TokenBudgetReport
 
     def resolve_inline_line_range(
@@ -96,5 +97,6 @@ class ParsedPRContext(BaseModel):
             file_diff.hunks.clear()
         self.files.clear()
         self.rendered_diff = ""
+        self.repo_context_summary = ""
         self.budget_report.included_files.clear()
         self.budget_report.omitted_files.clear()

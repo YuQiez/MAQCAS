@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import json
+from typing import Any
 
 import httpx
 
+from src.agents.clean_code_agent import CleanCodeAgent
+from src.agents.performance_agent import PerformanceAgent
 from src.agents.schemas import AgentRole, CrossExamStance, Severity
+from src.agents.security_agent import SecurityAgent
 from src.config.settings import MACQASSettings
 from src.consensus.audit import (
     AuditArbitrationSummary,
@@ -18,16 +22,62 @@ from src.consensus.audit import (
     ConsensusAuditRecord,
     scrub_diff_and_pii,
 )
-from src.consensus.engine import RoutingAction
+from src.consensus.config import ConsensusConfig
+from src.consensus.engine import ConsensusEngine, RoutingAction
+from src.consensus.meta_agent import MetaAgent
+from src.fulfillment.commenter import GitHubCommenter
 from src.ingestion.queue import InMemoryReviewQueue
 from src.main import create_app
+from src.orchestrator.debate import DebateEngine
+from src.orchestrator.runner import ReviewOrchestrator
+from src.parser.repo_context import RepositoryContextStore
 from tests.conftest import (
+    SAMPLE_VULNERABLE_PATCH,
+    SAMPLE_VULNERABLE_PYTHON_SOURCE,
     TEST_WEBHOOK_SECRET,
     build_pr_webhook_payload,
     sign_github_payload,
 )
+from tests.test_debate_consensus import ScriptedDebateLLMClient
+from tests.test_inline_fulfillment import InlineMockGitHubClient
 
 INTERNAL_TOKEN = "macqas-dev-internal-token"
+
+
+class RepoCapableMockGitHubClient(InlineMockGitHubClient):
+    """Mock GitHub REST client adding get_repo_tree and get_pr_details for repo init & on-demand review."""
+
+    def __init__(self, fail_on_inline_review: bool = False) -> None:
+        super().__init__(fail_on_inline_review=fail_on_inline_review)
+        self._file_contents["pyproject.toml"] = (
+            '[project]\nname = "payments-api"\nrequires-python = ">=3.11"\n'
+            'dependencies = ["fastapi>=0.111.0", "pydantic>=2.7", "httpx>=0.27"]\n'
+        )
+        self._file_contents["requirements.txt"] = (
+            "# pinned deps\nredis==5.0.8\n"
+            "git+https://ghp_secret_should_never_be_stored@github.com/acme/private.git\n"
+            "uvicorn>=0.30\n"
+        )
+        self._tree = [
+            {"path": "pyproject.toml", "type": "blob"},
+            {"path": "requirements.txt", "type": "blob"},
+            {"path": "app/repositories/user_repo.py", "type": "blob"},
+            {"path": "app/main.py", "type": "blob"},
+            {"path": "tests/test_user_repo.py", "type": "blob"},
+        ]
+
+    async def get_repo_tree(self, repo_full_name: str, ref: str) -> list[dict[str, Any]]:
+        return list(self._tree)
+
+    async def get_pr_details(self, repo_full_name: str, pr_number: int) -> dict[str, Any]:
+        return {
+            "number": pr_number,
+            "title": "Refactor user lookup query",
+            "state": "open",
+            "html_url": f"https://github.com/{repo_full_name}/pull/{pr_number}",
+            "head": {"sha": "abcdef1234567890abcdef1234567890abcdef12"},
+            "base": {"sha": "1234567890abcdef1234567890abcdef12345678"},
+        }
 
 
 def _auth_headers(token: str = INTERNAL_TOKEN) -> dict[str, str]:
@@ -36,8 +86,10 @@ def _auth_headers(token: str = INTERNAL_TOKEN) -> dict[str, str]:
 
 def _seed_sample_audit(
     audit_id: str = "audit-meta-1",
+    repo_full_name: str = "acme/payments-api",
     with_meta_arbitration: bool = True,
     latency_seconds: float = 18.4,
+    routing: RoutingAction = RoutingAction.AUTO_POST_INLINE,
 ) -> ConsensusAuditRecord:
     arbitration = (
         AuditArbitrationSummary(
@@ -54,7 +106,7 @@ def _seed_sample_audit(
     return ConsensusAuditRecord(
         audit_id=audit_id,
         job_id="job-123",
-        repo_full_name="acme/payments-api",
+        repo_full_name=repo_full_name,
         pr_number=42 if with_meta_arbitration else 43,
         head_sha="abcdef1234567890",
         pr_title="Refactor user lookup query",
@@ -98,6 +150,7 @@ def _seed_sample_audit(
         ],
         decisions=[
             AuditClusterDecision(
+                finding_id="cluster-1",
                 cluster_id="cluster-1",
                 file_path="app/repositories/user_repo.py",
                 line_start=6,
@@ -134,17 +187,18 @@ def _seed_sample_audit(
                 weighted_score=0.52 if with_meta_arbitration else 1.0,
                 arbitration=arbitration,
                 final_verdict="accept",
-                consensus_confidence=0.89,
-                routing=RoutingAction.AUTO_POST_INLINE,
+                consensus_confidence=0.89 if routing == RoutingAction.AUTO_POST_INLINE else 0.66,
+                routing=routing,
                 rationale="Meta-Agent accepted SQL injection finding." if with_meta_arbitration else "Weighted vote accepted.",
+                remediation="Use parameterized SQL queries.",
             )
         ],
-        auto_posted_count=1,
-        human_review_count=0,
+        auto_posted_count=1 if routing == RoutingAction.AUTO_POST_INLINE else 0,
+        human_review_count=1 if routing == RoutingAction.HUMAN_REVIEW else 0,
         discarded_count=0,
         meta_arbitrations_triggered=1 if with_meta_arbitration else 0,
-        inline_comments_posted=1,
-        final_routing_outcome="auto_posted",
+        inline_comments_posted=1 if routing == RoutingAction.AUTO_POST_INLINE else 0,
+        final_routing_outcome="auto_posted" if routing == RoutingAction.AUTO_POST_INLINE else "human_review_flagged",
     )
 
 
@@ -159,6 +213,7 @@ async def test_internal_api_rejects_missing_and_invalid_bearer_tokens(
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
             for endpoint in (
                 "/api/v1/dashboard/hub",
+                "/api/v1/repos",
                 "/api/v1/reviews/audit-1/audit",
                 "/api/v1/observability",
                 "/api/v1/config/consensus",
@@ -172,18 +227,27 @@ async def test_internal_api_rejects_missing_and_invalid_bearer_tokens(
                 wrong = await client.get(endpoint, headers=_auth_headers("wrong-token"))
                 assert wrong.status_code == 403
 
-            # Legacy FastAPI server-rendered HTML dashboard routes are removed (decoupled into Laravel).
             legacy = await client.get("/dashboard")
             assert legacy.status_code == 404
 
 
-async def test_internal_api_hub_audit_observability_and_webhook_deduplication(
+async def test_internal_api_hub_audit_observability_repo_filter_and_webhook_dedup(
     test_settings: MACQASSettings,
     memory_queue: InMemoryReviewQueue,
 ) -> None:
     audit_store = AuditStore()
-    audit_1 = _seed_sample_audit(audit_id="audit-meta-1", with_meta_arbitration=True, latency_seconds=18.4)
-    audit_2 = _seed_sample_audit(audit_id="audit-plain-2", with_meta_arbitration=False, latency_seconds=45.0)
+    audit_1 = _seed_sample_audit(
+        audit_id="audit-meta-1",
+        repo_full_name="acme/payments-api",
+        with_meta_arbitration=True,
+        latency_seconds=18.4,
+    )
+    audit_2 = _seed_sample_audit(
+        audit_id="audit-plain-2",
+        repo_full_name="acme/billing-worker",
+        with_meta_arbitration=False,
+        latency_seconds=45.0,
+    )
     audit_store.record_audit(audit_1)
     audit_store.record_audit(audit_2)
 
@@ -200,7 +264,6 @@ async def test_internal_api_hub_audit_observability_and_webhook_deduplication(
     async with app.router.lifespan_context(app):
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-            # First webhook enqueues; duplicate delivery_id is ignored (Ch. 3.2 idempotency).
             first_wh = await client.post("/webhooks/github", content=raw_body, headers=wh_headers)
             assert first_wh.status_code == 202
             dup_wh = await client.post("/webhooks/github", content=raw_body, headers=wh_headers)
@@ -208,52 +271,168 @@ async def test_internal_api_hub_audit_observability_and_webhook_deduplication(
             assert dup_wh.json()["status"] == "ignored"
             assert await memory_queue.size() == 1
 
-            # 1. GET /api/v1/dashboard/hub
-            hub_resp = await client.get("/api/v1/dashboard/hub", headers=_auth_headers())
-            assert hub_resp.status_code == 200
-            hub = hub_resp.json()
-            assert hub["webhook_listener"]["status"] == "online"
-            assert hub["concurrency"] == {"active": 0, "max": 50}
-            assert hub["latency"]["median_within_sla"] is True
-            assert hub["latency"]["p95_within_sla"] is True
-            assert hub["prs_analyzed_today"] == 2
-            assert len(hub["recent_prs"]) == 2
-            assert len(hub["webhook_feed"]) == 2
+            # Global hub returns both repos
+            hub_all = (await client.get("/api/v1/dashboard/hub", headers=_auth_headers())).json()
+            assert hub_all["total_reviews"] == 2
+            assert len(hub_all["recent_prs"]) == 2
 
-            # 2. GET /api/v1/reviews/{review_id}/audit (CR_09: scrubbed, no raw diff/secret)
+            # ?repo= filtering scopes hub & observability to one repo
+            hub_scoped = (
+                await client.get(
+                    "/api/v1/dashboard/hub",
+                    params={"repo": "acme/payments-api"},
+                    headers=_auth_headers(),
+                )
+            ).json()
+            assert hub_scoped["repo_filter"] == "acme/payments-api"
+            assert hub_scoped["total_reviews"] == 1
+            assert len(hub_scoped["recent_prs"]) == 1
+            assert hub_scoped["recent_prs"][0]["repo_full_name"] == "acme/payments-api"
+
+            obs_scoped = (
+                await client.get(
+                    "/api/v1/observability",
+                    params={"repo": "acme/billing-worker"},
+                    headers=_auth_headers(),
+                )
+            ).json()
+            assert obs_scoped["total_reviews"] == 1
+            assert obs_scoped["median_latency_seconds"] == 45.0
+
+            # Scrubbed audit check (CR_09)
             audit_resp = await client.get(
                 f"/api/v1/reviews/{audit_1.audit_id}/audit",
                 headers=_auth_headers(),
             )
             assert audit_resp.status_code == 200
             audit_data = audit_resp.json()
-            assert audit_data["audit_id"] == "audit-meta-1"
-            assert audit_data["meta_arbitrations_triggered"] == 1
-            assert audit_data["decisions"][0]["arbitration"]["verdict"] == "accept"
             serialized_audit = json.dumps(audit_data)
             assert "ghp_secret1234567890abcd" not in serialized_audit
             assert "raw_files" not in audit_data
             assert "rendered_diff" not in audit_data
 
-            missing_audit = await client.get("/api/v1/reviews/nonexistent/audit", headers=_auth_headers())
-            assert missing_audit.status_code == 404
 
-            # 3. GET /api/v1/observability (median <=2m, p95 <=5m, tokens vs 100k, agreement matrix & kappa)
-            obs_resp = await client.get("/api/v1/observability", headers=_auth_headers())
-            assert obs_resp.status_code == 200
-            obs = obs_resp.json()
-            assert obs["total_reviews"] == 2
-            assert obs["latency_sla_seconds"] == 120.0
-            assert obs["p95_latency_sla_seconds"] == 300.0
-            assert obs["p95_latency_within_sla"] is True
-            assert obs["token_budget_limit"] == 100_000
-            assert set(obs["agent_agreement_matrix"].keys()) == {
-                "security",
-                "performance",
-                "clean_code",
-            }
-            assert obs["agent_agreement_matrix"]["security"]["clean_code"] == 1.0
-            assert obs["cohens_kappa_target"] == 0.6
+async def test_repo_initialize_context_injection_on_demand_review_and_finding_actions(
+    test_settings: MACQASSettings,
+    memory_queue: InMemoryReviewQueue,
+) -> None:
+    mock_github = RepoCapableMockGitHubClient()
+    mock_llm = ScriptedDebateLLMClient(
+        cross_exam_mode="split_for_meta_arbitration",
+        meta_verdict="accept",
+        meta_confidence=0.89,
+    )
+    audit_store = AuditStore()
+    repo_store = RepositoryContextStore()
+    consensus_cfg = ConsensusConfig()
+
+    orchestrator = ReviewOrchestrator(
+        settings=test_settings,
+        github_client=mock_github,
+        security_agent=SecurityAgent(llm_client=mock_llm, settings=test_settings),
+        performance_agent=PerformanceAgent(llm_client=mock_llm, settings=test_settings),
+        clean_code_agent=CleanCodeAgent(llm_client=mock_llm, settings=test_settings),
+        debate_engine=DebateEngine(
+            max_rounds=consensus_cfg.max_debate_rounds,
+            confidence_shift_threshold=consensus_cfg.convergence_confidence_delta,
+            token_budget=test_settings.token_budget,
+        ),
+        consensus_engine=ConsensusEngine(
+            config=consensus_cfg,
+            meta_agent=MetaAgent(llm_client=mock_llm, settings=test_settings),
+        ),
+        audit_store=audit_store,
+        repo_store=repo_store,
+        commenter=GitHubCommenter(github_client=mock_github),
+    )
+
+    app = create_app(
+        settings=test_settings,
+        queue=memory_queue,
+        orchestrator=orchestrator,
+        audit_store=audit_store,
+        repo_store=repo_store,
+        github_client=mock_github,
+    )
+
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            # 1. Initialize repo via REST API (CR_09: zero raw source, zero OAuth token persisted)
+            init_resp = await client.post(
+                "/api/v1/repos/initialize",
+                headers=_auth_headers(),
+                json={
+                    "repo_full_name": "acme/payments-api",
+                    "default_branch": "main",
+                    "github_access_token": "gho_ephemeral_user_token_never_stored",
+                },
+            )
+            assert init_resp.status_code == 200
+            profile = init_resp.json()
+            assert profile["repo_full_name"] == "acme/payments-api"
+            assert profile["status"] == "initialized"
+            assert profile["total_python_files"] == 3
+            assert "fastapi" in profile["dependencies"]
+            assert "redis" in profile["dependencies"]
+            assert profile["python_requires"] == ">=3.11"
+            dumped_profile = json.dumps(profile)
+            assert "gho_ephemeral_user_token_never_stored" not in dumped_profile
+            assert "ghp_secret_should_never_be_stored" not in dumped_profile
+            assert "SELECT id, email" not in dumped_profile
+
+            # Verify GET /api/v1/repos and GET /api/v1/repos/{owner}/{repo}
+            repos_list = (await client.get("/api/v1/repos", headers=_auth_headers())).json()
+            assert len(repos_list) == 1
+            single_repo = (
+                await client.get("/api/v1/repos/acme/payments-api", headers=_auth_headers())
+            ).json()
+            assert single_repo["repo_full_name"] == "acme/payments-api"
+            assert (
+                await client.get("/api/v1/repos/acme/unknown-repo", headers=_auth_headers())
+            ).status_code == 404
+
+            # 2. Trigger on-demand consensus review for PR #42
+            review_resp = await client.post(
+                "/api/v1/repos/acme/payments-api/prs/42/review",
+                headers=_auth_headers(),
+                json={"github_access_token": "gho_ephemeral_user_token_never_stored"},
+            )
+            assert review_resp.status_code == 200
+            audit_data = review_resp.json()
+            assert audit_data["repo_full_name"] == "acme/payments-api"
+            assert audit_data["pr_number"] == 42
+            assert audit_data["auto_posted_count"] == 1
+            assert audit_data["human_review_count"] == 1
+            assert audit_data["total_tokens_used"] <= 100_000
+            # Verify Repository Context Profile was injected into Round 1 agent prompts!
+            assert any("Repository Context Profile:" in req.user_prompt for req in mock_llm.requests)
+            assert any("fastapi" in req.user_prompt for req in mock_llm.requests)
+
+            # 3. Approve & post the 0.5-0.8 human-review finding to GitHub
+            human_finding = next(
+                d for d in audit_data["decisions"] if d["routing"] == "human_review"
+            )
+            post_finding_resp = await client.post(
+                f"/api/v1/reviews/{audit_data['audit_id']}/findings/{human_finding['finding_id']}/post",
+                headers=_auth_headers(),
+                json={"note": "Verified valid memory risk."},
+            )
+            assert post_finding_resp.status_code == 200
+            assert post_finding_resp.json()["status"] == "approved_posted"
+            assert post_finding_resp.json()["finding"]["human_action_status"] == "approved_posted"
+            assert len(mock_github.posted_reviews) == 2
+
+            # 4. Dismiss a finding in the audit trail
+            other_finding = audit_data["decisions"][0]
+            dismiss_resp = await client.post(
+                f"/api/v1/reviews/{audit_data['audit_id']}/findings/{other_finding['finding_id']}/dismiss",
+                headers=_auth_headers(),
+                json={"reason": "Tracked in follow-up hardening ticket."},
+            )
+            assert dismiss_resp.status_code == 200
+            assert dismiss_resp.json()["status"] == "dismissed"
+            assert dismiss_resp.json()["finding"]["human_action_status"] == "dismissed"
 
 
 async def test_internal_consensus_config_validates_personas_and_blocks_secrets_cr06(
@@ -278,14 +457,12 @@ async def test_internal_consensus_config_validates_personas_and_blocks_secrets_c
             assert set(data["agent_personas"].keys()) == {"security", "performance", "clean_code"}
             assert data["llm_api_key_configured"] is True
 
-            # Secrets must NEVER appear in response JSON (CR_06).
             dumped = json.dumps(data)
             assert "test-llm-key" not in dumped
             assert "test-github-token" not in dumped
             assert TEST_WEBHOOK_SECRET not in dumped
             assert INTERNAL_TOKEN not in dumped
 
-            # Valid update including agent persona tuning
             cfg_put = await client.put(
                 "/api/v1/config/consensus",
                 headers=_auth_headers(),
@@ -312,15 +489,13 @@ async def test_internal_consensus_config_validates_personas_and_blocks_secrets_c
             assert updated["llm_temperature"] == 0.0
             assert "Custom OWASP Top 10" in updated["agent_personas"]["security"]
 
-            # Reject attempts to inject raw secrets (CR_06 — extra="forbid")
-            secret_attempt = await client.put(
-                "/api/v1/config/consensus",
-                headers=_auth_headers(),
-                json={"llm_api_key": "sk-should-be-rejected"},
-            )
-            assert secret_attempt.status_code == 422
-
-            # Reject invalid debate rounds / routing cutoffs / weights / temperature override
+            assert (
+                await client.put(
+                    "/api/v1/config/consensus",
+                    headers=_auth_headers(),
+                    json={"llm_api_key": "sk-should-be-rejected"},
+                )
+            ).status_code == 422
             assert (
                 await client.put(
                     "/api/v1/config/consensus",

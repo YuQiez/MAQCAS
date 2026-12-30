@@ -71,6 +71,12 @@ class MACQASSettings(BaseSettings):
         le=32_768,
         description="Maximum response tokens reserved for structured JSON output.",
     )
+    llm_max_context_tokens: int = Field(
+        default=16_384,
+        ge=2048,
+        le=MAX_TOKEN_BUDGET_CAP,
+        description="Per-call model context window limit (prevents Ollama/local LLM system-prompt truncation).",
+    )
     llm_timeout_seconds: float = Field(
         default=60.0,
         gt=0.0,

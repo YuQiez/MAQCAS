@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from enum import Enum
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 class Severity(str, Enum):
@@ -79,6 +79,11 @@ class AgentFinding(BaseModel):
         default=None,
         description="Optional rule/pattern tag (e.g. PEP8-E722, PERF-NPLUS1).",
     )
+
+    @field_validator("severity", mode="before")
+    @classmethod
+    def _normalize_severity(cls, value: object) -> object:
+        return value.strip().lower() if isinstance(value, str) else value
 
     @model_validator(mode="after")
     def _validate_line_bounds(self) -> AgentFinding:
@@ -171,6 +176,11 @@ class CrossExamResponseItem(BaseModel):
     counter_evidence: str = Field(default="")
     reviewer_role: AgentRole
 
+    @field_validator("stance", mode="before")
+    @classmethod
+    def _normalize_stance(cls, value: object) -> object:
+        return value.strip().lower() if isinstance(value, str) else value
+
 
 class DebateRoundRecord(BaseModel):
     """Summary of one debate round (Round 1 independent analysis or Round 2+ cross-examination)."""
@@ -213,6 +223,11 @@ class SecurityFinding(BaseModel):
     )
     evidence: str = Field(..., min_length=3, description="Concrete diff evidence justifying the finding.")
     remediation: str = Field(default="", description="Recommended minimal secure fix.")
+
+    @field_validator("severity", mode="before")
+    @classmethod
+    def _normalize_severity(cls, value: object) -> object:
+        return value.strip().lower() if isinstance(value, str) else value
 
     def to_agent_finding(self) -> AgentFinding:
         """Convert to the unified Iteration 2 `AgentFinding` schema."""

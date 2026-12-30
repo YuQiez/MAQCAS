@@ -36,6 +36,7 @@ from src.parser.diff_parser import (
     normalize_and_budget_pr_files,
 )
 from src.parser.github_client import GitHubClientProtocol
+from src.parser.repo_context import RepositoryContextStore
 
 logger = logging.getLogger(__name__)
 
@@ -65,6 +66,7 @@ class ReviewOrchestrator:
         debate_engine: DebateEngine | None = None,
         consensus_engine: ConsensusEngine | None = None,
         audit_store: AuditStore | None = None,
+        repo_store: RepositoryContextStore | None = None,
         on_session_cleanup: Callable[[SessionMemory], None] | None = None,
     ) -> None:
         self._settings = settings
@@ -75,6 +77,7 @@ class ReviewOrchestrator:
         self._debate_engine = debate_engine
         self._consensus_engine = consensus_engine
         self._audit_store = audit_store
+        self._repo_store = repo_store
         self._commenter = commenter
         self._on_session_cleanup = on_session_cleanup
         self._semaphore = asyncio.Semaphore(settings.max_concurrent_reviews)
@@ -135,14 +138,30 @@ class ReviewOrchestrator:
             )
         per_call_diff_tokens = remaining_for_diffs // num_calls
         max_overhead = max(overheads)
-        shared_context_budget = per_call_diff_tokens + max_overhead
+        # Also respect per-call model context window so local LLMs (e.g. Ollama) never drop the system prompt.
+        model_window_diff_cap = max(512, self._settings.llm_max_context_tokens - max_overhead)
+        bounded_diff_tokens = min(per_call_diff_tokens, model_window_diff_cap)
+        shared_context_budget = bounded_diff_tokens + max_overhead
         return shared_context_budget, max_overhead
+
+    def _resolve_repo_context_summary(self, repo_full_name: str) -> str:
+        if self._repo_store is None:
+            return ""
+        profile = self._repo_store.get(repo_full_name)
+        return profile.to_prompt_summary() if profile is not None else ""
 
     async def process_job(
         self,
         job: ReviewJob,
+        github_client_override: GitHubClientProtocol | None = None,
     ) -> SecurityReviewResult | MultiAgentReviewResult | ConsensusReviewResult:
         """Execute a PR review and guarantee ephemeral SessionMemory cleanup in `finally`."""
+        active_github = github_client_override or self._github_client
+        active_commenter = (
+            GitHubCommenter(github_client=active_github)
+            if github_client_override is not None
+            else self._commenter
+        )
         async with self._semaphore:
             started_at = time.monotonic()
             session = SessionMemory(
@@ -153,25 +172,38 @@ class ReviewOrchestrator:
             )
             self._active_sessions[job.job_id] = session
             try:
-                session.raw_files = await self._github_client.get_pr_files(
+                session.raw_files = await active_github.get_pr_files(
                     repo_full_name=job.repo_full_name,
                     pr_number=job.pr_number,
                 )
 
                 if self._settings.fetch_python_file_contents:
-                    await self._fetch_python_sources(job=job, session=session)
+                    await self._fetch_python_sources(
+                        job=job,
+                        session=session,
+                        github_client=active_github,
+                    )
 
                 if not self.is_multi_agent_enabled:
-                    return await self._process_single_agent(job=job, session=session)
+                    return await self._process_single_agent(
+                        job=job,
+                        session=session,
+                        commenter=active_commenter,
+                    )
 
                 if self.is_consensus_enabled:
                     return await self._process_consensus_debate(
                         job=job,
                         session=session,
                         started_at=started_at,
+                        commenter=active_commenter,
                     )
 
-                return await self._process_multi_agent(job=job, session=session)
+                return await self._process_multi_agent(
+                    job=job,
+                    session=session,
+                    commenter=active_commenter,
+                )
             finally:
                 # CR_09: Always wipe transient PR diffs, contents, and findings on completion or error.
                 session.wipe()
@@ -183,8 +215,12 @@ class ReviewOrchestrator:
         self,
         job: ReviewJob,
         session: SessionMemory,
+        commenter: GitHubCommenter | None = None,
     ) -> SecurityReviewResult:
         """Iteration 1 compatible SecurityAgent-only review path."""
+        active_commenter = commenter or self._commenter
+        repo_summary = self._resolve_repo_context_summary(job.repo_full_name)
+        repo_tokens = estimate_tokens(repo_summary)
         parsed_context = normalize_and_budget_pr_files(
             repo_full_name=job.repo_full_name,
             pr_number=job.pr_number,
@@ -192,14 +228,15 @@ class ReviewOrchestrator:
             raw_files=session.raw_files,
             file_contents=session.file_contents,
             token_budget=self._settings.token_budget,
-            reserved_overhead_tokens=self._reserved_prompt_overhead(),
+            reserved_overhead_tokens=self._reserved_prompt_overhead() + repo_tokens,
         )
+        parsed_context.repo_context_summary = repo_summary
         session.set_parsed_context(parsed_context)
 
         result = await self._security_agent.analyze(parsed_context)
         session.record_agent_result(result.to_agent_review_result())
 
-        comment_body, _ = await self._commenter.post_review(
+        comment_body, _ = await active_commenter.post_review(
             repo_full_name=job.repo_full_name,
             pr_number=job.pr_number,
             head_sha=job.head_sha,
@@ -213,8 +250,12 @@ class ReviewOrchestrator:
         self,
         job: ReviewJob,
         session: SessionMemory,
+        commenter: GitHubCommenter | None = None,
     ) -> MultiAgentReviewResult:
-        """Iteration 2 concurrent single-round multi-agent team pipeline."""
+        """Concurrent single-round multi-agent team pipeline."""
+        active_commenter = commenter or self._commenter
+        repo_summary = self._resolve_repo_context_summary(job.repo_full_name)
+        repo_tokens = estimate_tokens(repo_summary)
         shared_context_budget, reserved_overhead = self._compute_multi_agent_diff_budget(
             rounds_multiplier=1
         )
@@ -225,8 +266,9 @@ class ReviewOrchestrator:
             raw_files=session.raw_files,
             file_contents=session.file_contents,
             token_budget=shared_context_budget,
-            reserved_overhead_tokens=reserved_overhead,
+            reserved_overhead_tokens=reserved_overhead + repo_tokens,
         )
+        parsed_context.repo_context_summary = repo_summary
         parsed_context.budget_report.budget_limit = self._settings.token_budget
         session.set_parsed_context(parsed_context)
 
@@ -236,7 +278,10 @@ class ReviewOrchestrator:
         async def _run_agent(agent: BaseAgent[Any]) -> AgentReviewResult:
             async with per_agent_semaphore:
                 per_agent_cap = (
-                    agent.estimate_overhead_tokens() + parsed_context.budget_report.used_tokens + 256
+                    agent.estimate_overhead_tokens()
+                    + parsed_context.budget_report.used_tokens
+                    + repo_tokens
+                    + 256
                 )
                 return await agent.analyze_as_agent_result(
                     context=parsed_context,
@@ -252,7 +297,7 @@ class ReviewOrchestrator:
             deterministic_seed=self._settings.llm_seed,
         )
 
-        fulfillment = await self._commenter.post_multi_agent_review(
+        fulfillment = await active_commenter.post_multi_agent_review(
             repo_full_name=job.repo_full_name,
             pr_number=job.pr_number,
             head_sha=job.head_sha,
@@ -269,10 +314,14 @@ class ReviewOrchestrator:
         job: ReviewJob,
         session: SessionMemory,
         started_at: float,
+        commenter: GitHubCommenter | None = None,
     ) -> ConsensusReviewResult:
-        """Iteration 3 pipeline: Debate -> Clustering -> Weighted Voting -> MetaAgent -> Routing -> Audit."""
+        """Full Debate -> Clustering -> Weighted Voting -> MetaAgent -> Routing -> Audit pipeline."""
         assert self._debate_engine is not None
         assert self._consensus_engine is not None
+        active_commenter = commenter or self._commenter
+        repo_summary = self._resolve_repo_context_summary(job.repo_full_name)
+        repo_tokens = estimate_tokens(repo_summary)
 
         shared_context_budget, reserved_overhead = self._compute_multi_agent_diff_budget(
             rounds_multiplier=self._debate_engine.max_rounds
@@ -284,8 +333,9 @@ class ReviewOrchestrator:
             raw_files=session.raw_files,
             file_contents=session.file_contents,
             token_budget=shared_context_budget,
-            reserved_overhead_tokens=reserved_overhead,
+            reserved_overhead_tokens=reserved_overhead + repo_tokens,
         )
+        parsed_context.repo_context_summary = repo_summary
         parsed_context.budget_report.budget_limit = self._settings.token_budget
         session.set_parsed_context(parsed_context)
 
@@ -319,7 +369,7 @@ class ReviewOrchestrator:
         )
 
         audit_url = f"{self._settings.dashboard_base_url}/reviews/{provisional_audit.audit_id}/audit"
-        fulfillment = await self._commenter.post_consensus_review(
+        fulfillment = await active_commenter.post_consensus_review(
             repo_full_name=job.repo_full_name,
             pr_number=job.pr_number,
             head_sha=job.head_sha,
@@ -365,8 +415,10 @@ class ReviewOrchestrator:
         self,
         job: ReviewJob,
         session: SessionMemory,
+        github_client: GitHubClientProtocol | None = None,
     ) -> None:
         """Fetch changed Python files at head_sha via `contents:read` for AST line enrichment."""
+        client = github_client or self._github_client
         for entry in session.raw_files:
             filename = str(entry.get("filename", "")).strip()
             status = str(entry.get("status", "modified"))
@@ -375,7 +427,7 @@ class ReviewOrchestrator:
             if detect_language(filename) != "python":
                 continue
             try:
-                content = await self._github_client.get_file_content(
+                content = await client.get_file_content(
                     repo_full_name=job.repo_full_name,
                     file_path=filename,
                     ref=job.head_sha,
