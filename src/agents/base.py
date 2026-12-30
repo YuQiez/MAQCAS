@@ -18,6 +18,7 @@ from src.agents.schemas import (
     AgentReviewResult,
     AgentRole,
     CrossExamResponseItem,
+    coerce_text_field,
 )
 from src.config.settings import MACQASSettings
 from src.parser.diff_parser import estimate_tokens
@@ -33,8 +34,90 @@ TRAILING_COMMA_RE = re.compile(r",\s*([}\]])")
 TResult = TypeVar("TResult")
 
 
+def _repair_truncated_json_object(text: str) -> dict[str, Any] | None:
+    """Attempt to recover a valid JSON object truncated mid-generation at max_tokens."""
+    brace_idx = text.find("{")
+    if brace_idx == -1:
+        return None
+    fragment = text[brace_idx:].strip()
+    if not fragment:
+        return None
+
+    # Walk the fragment tracking string state and open delimiters so we can cleanly close them.
+    in_string = False
+    escaped = False
+    stack: list[str] = []
+    for ch in fragment:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch in "{[":
+            stack.append("}" if ch == "{" else "]")
+        elif ch in "}]" and stack and stack[-1] == ch:
+            stack.pop()
+
+    # Strategy 1: Close an open string + close all open delimiters directly.
+    attempts: list[str] = []
+    closed_fragment = fragment
+    if in_string:
+        if escaped:
+            closed_fragment = closed_fragment[:-1]
+        closed_fragment += '"'
+    # Strip trailing dangling colon / comma / incomplete key-value token before closing.
+    trimmed = re.sub(r'[:,]\s*$', "", closed_fragment)
+    trimmed_no_dangling_key = re.sub(r',\s*"[^"]*"\s*:\s*$', "", trimmed)
+    trimmed_no_key_only = re.sub(r',\s*"[^"]*"\s*$', "", trimmed_no_dangling_key)
+    closing = "".join(reversed(stack))
+    for base in (closed_fragment, trimmed, trimmed_no_dangling_key, trimmed_no_key_only):
+        attempts.append(TRAILING_COMMA_RE.sub(r"\1", base + closing))
+
+    # Strategy 2: Roll back to the last complete `}` inside a truncated list (`findings` or `responses`).
+    last_obj_end = fragment.rfind("}")
+    while last_obj_end > 0:
+        prefix = fragment[: last_obj_end + 1]
+        # Recompute remaining open stack for this prefix
+        p_in_str = False
+        p_esc = False
+        p_stack: list[str] = []
+        for ch in prefix:
+            if p_in_str:
+                if p_esc:
+                    p_esc = False
+                elif ch == "\\":
+                    p_esc = True
+                elif ch == '"':
+                    p_in_str = False
+                continue
+            if ch == '"':
+                p_in_str = True
+            elif ch in "{[":
+                p_stack.append("}" if ch == "{" else "]")
+            elif ch in "}]" and p_stack and p_stack[-1] == ch:
+                p_stack.pop()
+        if not p_in_str:
+            attempts.append(TRAILING_COMMA_RE.sub(r"\1", prefix + "".join(reversed(p_stack))))
+            break
+        last_obj_end = fragment.rfind("}", 0, last_obj_end)
+
+    for candidate in attempts:
+        try:
+            obj = json.loads(candidate, strict=False)
+            if isinstance(obj, dict):
+                return obj
+        except json.JSONDecodeError:
+            continue
+    return None
+
+
 def _try_parse_json_object(text: str) -> dict[str, Any] | None:
-    """Attempt strict JSON object parsing with light recovery for trailing commas and trailing prose."""
+    """Attempt strict JSON object parsing with recovery for trailing commas and truncated JSON."""
     if not text or "{" not in text:
         return None
     candidates = [text, TRAILING_COMMA_RE.sub(r"\1", text)]
@@ -54,7 +137,14 @@ def _try_parse_json_object(text: str) -> dict[str, Any] | None:
                     return obj
             except json.JSONDecodeError:
                 pass
-    return None
+    repaired = _repair_truncated_json_object(text)
+    if repaired is not None:
+        logger.warning(
+            "Recovered truncated JSON object from LLM output (original len=%d, keys=%s).",
+            len(text),
+            list(repaired.keys()),
+        )
+    return repaired
 
 
 def extract_json_text(raw_content: str) -> str:
@@ -132,9 +222,9 @@ class BaseAgent(ABC, Generic[TResult]):
             f"Files Omitted: {len(context.budget_report.omitted_files)}\n"
             f"Budget Truncated: {truncation_notice}\n\n"
             f"{repo_profile_block}"
-            "Normalized Diff:\n"
+            "Normalized Diff (cite exact L<num>: added/modified lines only):\n"
             f"{context.rendered_diff or '[No reviewable text diff in this pull request]'}\n\n"
-            "Return ONLY a single valid JSON object matching the required schema (no prose)."
+            "Keep reasoning brief (1-2 sentences max per claim) and return ONLY a single compact valid JSON object matching the required schema."
         )
 
     async def _invoke_deterministic_prompt(
@@ -142,12 +232,18 @@ class BaseAgent(ABC, Generic[TResult]):
         system_prompt: str,
         user_prompt: str,
         token_budget_override: int | None = None,
+        max_output_tokens_override: int | None = None,
     ) -> tuple[dict[str, Any], DeterministicLLMResponse, int]:
         """Validate token budget, invoke deterministic LLM, and strictly parse a JSON object."""
+        max_out = (
+            min(max_output_tokens_override, self._settings.llm_max_output_tokens)
+            if max_output_tokens_override is not None
+            else self._settings.llm_max_output_tokens
+        )
         estimated_total = (
             estimate_tokens(system_prompt)
             + estimate_tokens(user_prompt)
-            + self._settings.llm_max_output_tokens
+            + max_out
         )
         effective_budget = (
             min(token_budget_override, self._settings.token_budget)
@@ -168,7 +264,7 @@ class BaseAgent(ABC, Generic[TResult]):
             top_p=self._settings.llm_top_p,
             do_sample=self._settings.llm_do_sample,
             seed=self._settings.llm_seed,
-            max_output_tokens=self._settings.llm_max_output_tokens,
+            max_output_tokens=max_out,
         )
         response = await self._llm_client.complete_json(request)
 
@@ -214,13 +310,17 @@ class BaseAgent(ABC, Generic[TResult]):
             f"You are the MACQAS {self.agent_role.value.replace('_', ' ').title()} Agent "
             "participating in a structured multi-agent cross-examination round.\n"
             "Review peer claims strictly against the supplied PR diff.\n"
-            "For each peer claim, issue a stance (`corroborate`, `rebut`, or `abstain`), "
-            "your `adjusted_confidence` (0.0 to 1.0), concise `rationale`, and optional "
-            "`counter_evidence` referencing the exact `claim_id`.\n"
-            "Optionally list `new_claims` only if you uncovered a material, previously unraised defect.\n"
-            "Output ONLY valid JSON matching:\n"
-            '{"responses": [{"claim_id": "claim-1", "stance": "corroborate|rebut|abstain", '
-            '"adjusted_confidence": 0.9, "rationale": "string", "counter_evidence": "string"}], '
+            "For each peer claim, issue a stance (`corroborate`, `rebut`, `refine`, or `abstain`), "
+            "your `adjusted_confidence` (0.0 to 1.0), concise 1-sentence `rationale` (max 15 words), "
+            "and optional `counter_evidence` referencing the exact `claim_id`.\n"
+            "Rules:\n"
+            "- Challenge and `rebut` weak, speculative, out-of-domain duplicate, or Low-severity style nitpicks (set `adjusted_confidence` below 0.5 so consensus discards them).\n"
+            "- `corroborate` concrete, diff-grounded defects backed by the added lines.\n"
+            "- Use `abstain` only if a concrete claim is outside your domain and you have no evidence to challenge it.\n"
+            "- Keep `new_claims` empty unless you found a critical, previously unraised defect.\n"
+            "Output ONLY compact valid JSON matching:\n"
+            '{"responses": [{"claim_id": "claim-1", "stance": "corroborate|rebut|refine|abstain", '
+            '"adjusted_confidence": 0.9, "rationale": "short 1-sentence rationale", "counter_evidence": ""}], '
             '"new_claims": []}'
         )
 
@@ -276,6 +376,7 @@ class BaseAgent(ABC, Generic[TResult]):
             system_prompt=system_prompt,
             user_prompt=user_prompt,
             token_budget_override=token_budget_override,
+            max_output_tokens_override=1024,
         )
 
         valid_claim_ids = {claim.claim_id for claim in peer_claims if claim.claim_id}
@@ -292,8 +393,23 @@ class BaseAgent(ABC, Generic[TResult]):
                     f"{self.__class__.__name__} expected each cross-exam response to be an object."
                 )
             entry = dict(raw_item)
+            if "claim_id" not in entry and "target_claim_id" in entry:
+                entry["claim_id"] = entry["target_claim_id"]
+            if "adjusted_confidence" not in entry and "confidence" in entry:
+                entry["adjusted_confidence"] = entry["confidence"]
+            if "rationale" not in entry:
+                entry["rationale"] = entry.get("argument") or entry.get("reason") or "Peer review response."
             entry.setdefault("reviewer_role", self.agent_role.value)
-            item = CrossExamResponseItem.model_validate(entry)
+            try:
+                item = CrossExamResponseItem.model_validate(entry)
+            except Exception as exc:
+                logger.warning(
+                    "%s skipping malformed cross-exam entry %r: %s",
+                    self.__class__.__name__,
+                    entry,
+                    exc,
+                )
+                continue
             if valid_claim_ids and item.claim_id not in valid_claim_ids:
                 continue
             validated_responses.append(item)
@@ -310,12 +426,51 @@ class BaseAgent(ABC, Generic[TResult]):
                 raise ValueError(
                     f"{self.__class__.__name__} expected each new_claim entry to be an object."
                 )
-            entry = dict(raw_claim)
+            entry = self._normalize_finding_aliases(raw_claim)
             entry.setdefault("agent_role", self.agent_role.value)
-            validated_new_claims.append(AgentFinding.model_validate(entry))
+            try:
+                validated_new_claims.append(AgentFinding.model_validate(entry))
+            except Exception as exc:
+                logger.warning(
+                    "%s skipping malformed new_claim entry %r: %s",
+                    self.__class__.__name__,
+                    entry,
+                    exc,
+                )
 
         tokens_used = response.total_tokens if response.total_tokens > 0 else estimated_total
         return validated_responses, validated_new_claims, tokens_used
+
+    def _normalize_finding_aliases(self, raw_item: dict[str, Any]) -> dict[str, Any]:
+        """Accept common LLM key aliases (finding/message/file/line_range/start_line/line)."""
+        normalized = dict(raw_item)
+        if "claim" not in normalized:
+            for alias in ("finding", "message", "title", "issue", "description"):
+                if normalized.get(alias):
+                    normalized["claim"] = normalized[alias]
+                    break
+        if "file_path" not in normalized:
+            for alias in ("file", "filename", "path"):
+                if normalized.get(alias):
+                    normalized["file_path"] = normalized[alias]
+                    break
+        line_range = normalized.get("line_range")
+        if isinstance(line_range, dict):
+            normalized.setdefault("line_start", line_range.get("start"))
+            normalized.setdefault("line_end", line_range.get("end", line_range.get("start")))
+        if "line_start" not in normalized:
+            for alias in ("start_line", "line", "line_number"):
+                if normalized.get(alias) is not None:
+                    normalized["line_start"] = normalized[alias]
+                    break
+        if "line_end" not in normalized:
+            if normalized.get("end_line") is not None:
+                normalized["line_end"] = normalized["end_line"]
+            elif normalized.get("line_start") is not None:
+                normalized["line_end"] = normalized["line_start"]
+        if not normalized.get("evidence") and normalized.get("claim"):
+            normalized["evidence"] = normalized["claim"]
+        return normalized
 
     def _parse_standard_agent_result(
         self,
@@ -337,7 +492,7 @@ class BaseAgent(ABC, Generic[TResult]):
                 raise ValueError(
                     f"{self.__class__.__name__} expected each finding entry to be a JSON object."
                 )
-            normalized = dict(raw_item)
+            normalized = self._normalize_finding_aliases(raw_item)
             normalized.setdefault("agent_role", self.agent_role.value)
             finding = AgentFinding.model_validate(normalized)
             if finding.agent_role != self.agent_role:
@@ -350,7 +505,7 @@ class BaseAgent(ABC, Generic[TResult]):
         default_summary = f"{self.agent_role.value.replace('_', ' ').title()} review completed."
         result = AgentReviewResult(
             agent_role=self.agent_role,
-            summary=str(parsed_json.get("summary") or "").strip() or default_summary,
+            summary=coerce_text_field(parsed_json.get("summary"), default=default_summary),
             findings=validated_findings,
             model_used=response.model or self._settings.llm_model,
             deterministic_seed=self._settings.llm_seed,

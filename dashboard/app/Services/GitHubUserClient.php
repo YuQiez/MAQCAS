@@ -65,18 +65,61 @@ class GitHubUserClient
     }
 
     /**
-     * Fetch recent Pull Requests (open, closed, merged) for a repository.
+     * Fetch repository metadata (e.g., default_branch) via GitHub REST API.
+     *
+     * @return array<string, mixed>
+     * @throws RequestException
+     */
+    public function getRepository(string $accessToken, string $owner, string $repo): array
+    {
+        $data = $this->http($accessToken)
+            ->get("/repos/{$owner}/{$repo}")
+            ->throw()
+            ->json();
+
+        return is_array($data) ? $data : [];
+    }
+
+    /**
+     * List repository branches via GitHub REST API.
      *
      * @return array<int, array<string, mixed>>
      * @throws RequestException
      */
-    public function listPullRequests(string $accessToken, string $owner, string $repo): array
+    public function listBranches(string $accessToken, string $owner, string $repo): array
     {
-        $prs = $this->http($accessToken)
-            ->get("/repos/{$owner}/{$repo}/pulls", [
-                'state' => 'all',
-                'per_page' => 20,
+        $branches = $this->http($accessToken)
+            ->get("/repos/{$owner}/{$repo}/branches", [
+                'per_page' => 100,
             ])
+            ->throw()
+            ->json();
+
+        return is_array($branches) ? $branches : [];
+    }
+
+    /**
+     * Fetch recent Pull Requests (open, closed, merged) optionally filtered by target base branch.
+     *
+     * @return array<int, array<string, mixed>>
+     * @throws RequestException
+     */
+    public function listPullRequests(
+        string $accessToken,
+        string $owner,
+        string $repo,
+        ?string $baseBranch = null,
+    ): array {
+        $params = [
+            'state' => 'all',
+            'per_page' => 20,
+        ];
+        if ($baseBranch !== null && $baseBranch !== '' && $baseBranch !== 'all') {
+            $params['base'] = $baseBranch;
+        }
+
+        $prs = $this->http($accessToken)
+            ->get("/repos/{$owner}/{$repo}/pulls", $params)
             ->throw()
             ->json();
 

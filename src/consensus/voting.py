@@ -123,7 +123,7 @@ def evaluate_cluster_votes(
             )
         )
 
-        if stance == CrossExamStance.CORROBORATE:
+        if stance in (CrossExamStance.CORROBORATE, CrossExamStance.REFINE):
             support_weight += effective
             support_spec_sum += spec_weight
             support_conf_weighted += confidence * spec_weight

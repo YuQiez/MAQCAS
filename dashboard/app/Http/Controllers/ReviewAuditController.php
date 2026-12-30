@@ -3,6 +3,7 @@
 namespace App\Http\Controllers;
 
 use App\Services\MacqasClient;
+use App\Support\ReviewTextPresenter;
 use Illuminate\Http\Client\RequestException;
 use Illuminate\Http\Request;
 use Illuminate\View\View;
@@ -25,6 +26,8 @@ class ReviewAuditController extends Controller
             }
             abort(502, 'Failed to fetch PR audit trail from MACQAS Core API.');
         }
+
+        $audit = ReviewTextPresenter::normalizeAudit($audit);
 
         $arbitratedDecisions = array_values(array_filter(
             $audit['decisions'] ?? [],

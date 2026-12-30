@@ -21,6 +21,10 @@ services:
       REDIS_URL: redis://redis:6379/0
       DASHBOARD_BASE_URL: http://localhost:8080
       ENABLE_BACKGROUND_WORKER: "true"
+      MACQAS_STATE_DB_PATH: /app/data/macqas_state.db
+    volumes:
+      - ./data:/app/data
+      - ./eval/datasets:/app/eval/datasets:ro
     ports:
       - "8000:8000"
     depends_on:

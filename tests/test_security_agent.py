@@ -112,6 +112,52 @@ async def test_security_agent_rejects_malformed_json_output(
         await agent.analyze(context)
 
 
+async def test_security_agent_coerces_dict_summary_and_nested_text_fields(
+    test_settings: MACQASSettings,
+) -> None:
+    dict_summary_response = {
+        "summary": {
+            "files_modified": ["src/consensus/audit.py"],
+            "notes": ["Handles zero total pairs gracefully"],
+        },
+        "findings": [
+            {
+                "finding": "SQL Injection via f-string",
+                "file": "app/repositories/user_repo.py",
+                "line_range": {"start": 6, "end": 7},
+                "severity": "HIGH",
+                "confidence": 0.91,
+                "evidence": ["L6: query = f'SELECT ...'", "Unescaped user input"],
+                "remediation": {"fix": "Use parameterized placeholders"},
+            }
+        ],
+    }
+    mock_llm = MockDeterministicLLMClient(response_payload=dict_summary_response)
+    agent = SecurityAgent(llm_client=mock_llm, settings=test_settings)
+    context = normalize_and_budget_pr_files(
+        repo_full_name="acme/payments-api",
+        pr_number=42,
+        head_sha="abcdef1234567",
+        raw_files=[
+            {
+                "filename": "app/repositories/user_repo.py",
+                "status": "modified",
+                "patch": SAMPLE_VULNERABLE_PATCH,
+            }
+        ],
+        file_contents={"app/repositories/user_repo.py": SAMPLE_VULNERABLE_PYTHON_SOURCE},
+    )
+
+    result = await agent.analyze(context)
+
+    assert isinstance(result.summary, str)
+    assert "src/consensus/audit.py" in result.summary
+    assert "Handles zero total pairs gracefully" in result.summary
+    assert len(result.findings) == 1
+    assert "L6: query = f'SELECT ...'" in result.findings[0].evidence
+    assert "parameterized placeholders" in result.findings[0].remediation
+
+
 async def test_commercial_llm_client_sends_deterministic_payload() -> None:
     captured_body: dict[str, object] = {}
 

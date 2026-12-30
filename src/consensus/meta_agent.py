@@ -5,11 +5,11 @@ from __future__ import annotations
 import json
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from src.agents.base import extract_json_text
+from src.agents.base import _try_parse_json_object, extract_json_text
 from src.agents.llm_client import DeterministicLLMClient, DeterministicLLMRequest
-from src.agents.schemas import CrossExamResponseItem
+from src.agents.schemas import CrossExamResponseItem, coerce_text_field
 from src.config.settings import MACQASSettings
 from src.consensus.clustering import ClaimCluster
 from src.consensus.voting import VotingDecision
@@ -41,6 +41,16 @@ class ArbitrationVerdict(BaseModel):
     final_confidence: float = Field(..., ge=0.0, le=1.0)
     rationale: str = Field(..., min_length=3)
     tokens_estimated: int = Field(default=0, ge=0)
+
+    @field_validator("verdict", mode="before")
+    @classmethod
+    def _normalize_verdict(cls, value: object) -> object:
+        return value.strip().lower() if isinstance(value, str) else value
+
+    @field_validator("rationale", mode="before")
+    @classmethod
+    def _coerce_rationale(cls, value: object) -> str:
+        return coerce_text_field(value)
 
 
 class MetaAgent:
@@ -146,19 +156,15 @@ class MetaAgent:
         )
         response = await self._llm_client.complete_json(request)
 
-        try:
-            parsed = json.loads(extract_json_text(response.content))
-        except json.JSONDecodeError as exc:
-            raise ValueError("MetaAgent received non-JSON output from LLM.") from exc
-
-        if not isinstance(parsed, dict):
-            raise ValueError("MetaAgent expected a JSON object from LLM.")
+        parsed = _try_parse_json_object(extract_json_text(response.content))
+        if parsed is None:
+            raise ValueError("MetaAgent received non-JSON output from LLM.")
 
         tokens_used = response.total_tokens if response.total_tokens > 0 else estimated_tokens
         return ArbitrationVerdict(
             cluster_id=cluster.cluster_id,
             verdict=parsed.get("verdict"),
             final_confidence=parsed.get("final_confidence"),
-            rationale=str(parsed.get("rationale") or "").strip(),
+            rationale=coerce_text_field(parsed.get("rationale")),
             tokens_estimated=tokens_used,
         )

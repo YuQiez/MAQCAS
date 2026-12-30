@@ -5,7 +5,12 @@ from __future__ import annotations
 from typing import Any, ClassVar
 
 from src.agents.base import BaseAgent
-from src.agents.schemas import AgentReviewResult, AgentRole, SecurityReviewResult
+from src.agents.schemas import (
+    AgentReviewResult,
+    AgentRole,
+    SecurityReviewResult,
+    coerce_text_field,
+)
 from src.parser.models import ParsedPRContext
 
 SECURITY_AGENT_SYSTEM_PROMPT = """\
@@ -22,12 +27,13 @@ Ground every finding strictly in the OWASP Top 10 (2021) and CWE taxonomy:
 - A09:2021 Security Logging and Monitoring Failures (e.g., CWE-532 Sensitive Information in Logs)
 - A10:2021 Server-Side Request Forgery (e.g., CWE-918 SSRF)
 
-Strict Review Rules (Conservatism Rubric):
+Strict Review Rules (Conservatism & Domain Boundary Rubric):
 1. Analyze ONLY the supplied PR diff and AST scope annotations. Never speculate about unseen files.
-2. Report only concrete, evidence-backed security issues introduced or exposed by the diff.
-3. Every finding MUST include exact `file`, `line_range` (`start` and `end`, 1-based inclusive from the `L<num>:` annotations), `severity` (`critical`, `high`, `medium`, `low`, or `info`), `confidence` (float 0.0 to 1.0), `cwe_id`, `owasp_category`, `evidence`, and `remediation`.
-4. If no security vulnerabilities are present, return an empty `findings` array and a concise `summary`.
-5. Limit output to at most the top 8 highest-severity findings, keep `evidence` under 140 characters with properly JSON-escaped quotes, and output ONLY a single valid JSON object conforming exactly to this schema (no prose outside JSON):
+2. Report ONLY concrete, demonstrable OWASP Top 10 / CWE security vulnerabilities introduced or exposed by the added/modified (`+`) lines.
+3. STRICT DOMAIN BOUNDARY: Do NOT report performance issues (e.g., missing SQL `LIMIT`, O(n^2) loops, N+1 queries, `time.sleep`) or style/PEP 8 issues (e.g., bare `except:`, naming, mutable defaults). Leave those strictly to the dedicated scalability and maintainability reviewers.
+4. Every finding MUST include exact `file`, `line_range` (`start` and `end`, 1-based inclusive matching the exact `L<num>:` added/modified lines), `severity` (`critical`, `high`, `medium`, `low`, or `info`), `confidence` (float 0.0 to 1.0), `cwe_id`, `owasp_category`, `evidence`, and `remediation`.
+5. If the PR is clean or contains only non-security issues, return `"findings": []` and a concise 1-sentence `summary`. Never invent nitpicks.
+6. Keep reasoning brief, keep `evidence` and `remediation` to 1 short sentence each (under 140 chars), limit to top 5 highest-severity findings, and output ONLY a single valid JSON object (no prose outside JSON):
 {
   "summary": "string",
   "findings": [
@@ -50,8 +56,10 @@ Strict Review Rules (Conservatism Rubric):
 def _normalize_security_payload(parsed_json: dict[str, Any]) -> dict[str, Any]:
     """Accept either Iteration 1 (`finding`/`file`/`line_range`) or Iteration 2 (`claim`/`file_path`/`line_start`/`line_end`) finding keys."""
     normalized_payload = dict(parsed_json)
-    if not str(normalized_payload.get("summary") or "").strip():
-        normalized_payload["summary"] = "Security review completed."
+    normalized_payload["summary"] = coerce_text_field(
+        normalized_payload.get("summary"),
+        default="Security review completed.",
+    )
     raw_findings = normalized_payload.get("findings")
     if not isinstance(raw_findings, list):
         return normalized_payload
@@ -62,15 +70,26 @@ def _normalize_security_payload(parsed_json: dict[str, Any]) -> dict[str, Any]:
             normalized_findings.append(item)
             continue
         entry = dict(item)
-        if "finding" not in entry and "claim" in entry:
-            entry["finding"] = entry["claim"]
-        if "file" not in entry and "file_path" in entry:
-            entry["file"] = entry["file_path"]
-        if "line_range" not in entry and "line_start" in entry and "line_end" in entry:
-            entry["line_range"] = {
-                "start": entry["line_start"],
-                "end": entry["line_end"],
-            }
+        if "finding" not in entry:
+            for alias in ("claim", "message", "title", "issue", "description"):
+                if entry.get(alias):
+                    entry["finding"] = entry[alias]
+                    break
+        if "file" not in entry:
+            for alias in ("file_path", "filename", "path"):
+                if entry.get(alias):
+                    entry["file"] = entry[alias]
+                    break
+        if "line_range" not in entry:
+            start = entry.get("line_start") or entry.get("start_line") or entry.get("line") or entry.get("line_number")
+            end = entry.get("line_end") or entry.get("end_line") or start
+            if start is not None:
+                entry["line_range"] = {
+                    "start": start,
+                    "end": end if end is not None else start,
+                }
+        if not entry.get("evidence") and entry.get("finding"):
+            entry["evidence"] = entry["finding"]
         normalized_findings.append(entry)
 
     normalized_payload["findings"] = normalized_findings
