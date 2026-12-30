@@ -30,6 +30,7 @@ from src.ingestion.models import ReviewJob
 from src.ingestion.queue import ReviewQueue
 from src.orchestrator.debate import DebateEngine
 from src.orchestrator.memory import SessionMemory
+from src.orchestrator.progress import ReviewProgressStore, ReviewStage
 from src.parser.diff_parser import (
     detect_language,
     estimate_tokens,
@@ -67,6 +68,7 @@ class ReviewOrchestrator:
         consensus_engine: ConsensusEngine | None = None,
         audit_store: AuditStore | None = None,
         repo_store: RepositoryContextStore | None = None,
+        progress_store: ReviewProgressStore | None = None,
         on_session_cleanup: Callable[[SessionMemory], None] | None = None,
     ) -> None:
         self._settings = settings
@@ -78,6 +80,7 @@ class ReviewOrchestrator:
         self._consensus_engine = consensus_engine
         self._audit_store = audit_store
         self._repo_store = repo_store
+        self._progress_store = progress_store
         self._commenter = commenter
         self._on_session_cleanup = on_session_cleanup
         self._semaphore = asyncio.Semaphore(settings.max_concurrent_reviews)
@@ -144,16 +147,25 @@ class ReviewOrchestrator:
         shared_context_budget = bounded_diff_tokens + max_overhead
         return shared_context_budget, max_overhead
 
-    def _resolve_repo_context_summary(self, repo_full_name: str) -> str:
+    def _resolve_repo_context_summary(
+        self,
+        repo_full_name: str,
+        branch: str | None = None,
+    ) -> str:
         if self._repo_store is None:
             return ""
-        profile = self._repo_store.get(repo_full_name)
+        profile = self._repo_store.get(repo_full_name, branch=branch)
+        if profile is None and branch:
+            profile = self._repo_store.get(repo_full_name)
         return profile.to_prompt_summary() if profile is not None else ""
 
     async def process_job(
         self,
         job: ReviewJob,
         github_client_override: GitHubClientProtocol | None = None,
+        review_id: str | None = None,
+        base_branch: str | None = None,
+        publish_to_github: bool = True,
     ) -> SecurityReviewResult | MultiAgentReviewResult | ConsensusReviewResult:
         """Execute a PR review and guarantee ephemeral SessionMemory cleanup in `finally`."""
         active_github = github_client_override or self._github_client
@@ -162,6 +174,7 @@ class ReviewOrchestrator:
             if github_client_override is not None
             else self._commenter
         )
+        progress = self._progress_store
         async with self._semaphore:
             started_at = time.monotonic()
             session = SessionMemory(
@@ -172,6 +185,14 @@ class ReviewOrchestrator:
             )
             self._active_sessions[job.job_id] = session
             try:
+                if progress is not None and review_id is not None:
+                    progress.set_stage(
+                        review_id,
+                        ReviewStage.PARSING_DIFF,
+                        f"Fetching PR #{job.pr_number} diff and normalizing AST line ranges.",
+                        active_agents=[],
+                    )
+
                 session.raw_files = await active_github.get_pr_files(
                     repo_full_name=job.repo_full_name,
                     pr_number=job.pr_number,
@@ -197,6 +218,9 @@ class ReviewOrchestrator:
                         session=session,
                         started_at=started_at,
                         commenter=active_commenter,
+                        review_id=review_id,
+                        base_branch=base_branch,
+                        publish_to_github=publish_to_github,
                     )
 
                 return await self._process_multi_agent(
@@ -204,6 +228,16 @@ class ReviewOrchestrator:
                     session=session,
                     commenter=active_commenter,
                 )
+            except Exception as exc:
+                if progress is not None and review_id is not None:
+                    progress.set_stage(
+                        review_id,
+                        ReviewStage.FAILED,
+                        f"Review failed: {type(exc).__name__}: {exc}",
+                        active_agents=[],
+                        error=f"{type(exc).__name__}: {exc}",
+                    )
+                raise
             finally:
                 # CR_09: Always wipe transient PR diffs, contents, and findings on completion or error.
                 session.wipe()
@@ -315,12 +349,16 @@ class ReviewOrchestrator:
         session: SessionMemory,
         started_at: float,
         commenter: GitHubCommenter | None = None,
+        review_id: str | None = None,
+        base_branch: str | None = None,
+        publish_to_github: bool = True,
     ) -> ConsensusReviewResult:
         """Full Debate -> Clustering -> Weighted Voting -> MetaAgent -> Routing -> Audit pipeline."""
         assert self._debate_engine is not None
         assert self._consensus_engine is not None
         active_commenter = commenter or self._commenter
-        repo_summary = self._resolve_repo_context_summary(job.repo_full_name)
+        progress = self._progress_store
+        repo_summary = self._resolve_repo_context_summary(job.repo_full_name, branch=base_branch)
         repo_tokens = estimate_tokens(repo_summary)
 
         shared_context_budget, reserved_overhead = self._compute_multi_agent_diff_budget(
@@ -342,10 +380,20 @@ class ReviewOrchestrator:
         agent_results_map, transcript = await self._debate_engine.run_debate(
             agents=self.active_agents,
             context=parsed_context,
+            progress_store=progress,
+            review_id=review_id,
         )
         for res in agent_results_map.values():
             session.record_agent_result(res)
         session.debate_transcript = transcript
+
+        if progress is not None and review_id is not None:
+            progress.set_stage(
+                review_id,
+                ReviewStage.CONSENSUS_VOTING,
+                f"Clustering {len(transcript.final_claims)} claim(s) and tallying weighted votes.",
+                active_agents=[],
+            )
 
         remaining_tokens = max(0, self._settings.token_budget - transcript.total_tokens_estimated)
         outcome = await self._consensus_engine.evaluate(
@@ -354,6 +402,50 @@ class ReviewOrchestrator:
             remaining_token_budget=remaining_tokens,
         )
         session.consensus_outcome = outcome
+
+        if progress is not None and review_id is not None:
+            if outcome.meta_arbitrations_triggered > 0:
+                progress.set_stage(
+                    review_id,
+                    ReviewStage.META_ARBITRATION,
+                    f"Meta-Agent resolved {outcome.meta_arbitrations_triggered} split vote(s).",
+                    active_agents=["meta_agent"],
+                )
+                for dec in outcome.decisions:
+                    if dec.arbitration is not None:
+                        progress.add_event(
+                            review_id,
+                            stage=ReviewStage.META_ARBITRATION,
+                            speaker="meta_agent",
+                            event_type="arbitration",
+                            message=(
+                                f"Binding verdict {dec.arbitration.verdict.upper()} "
+                                f"({dec.arbitration.final_confidence:.0%}) on {dec.cluster_id}: "
+                                f"{dec.arbitration.rationale}"
+                            ),
+                        )
+            if publish_to_github:
+                progress.set_stage(
+                    review_id,
+                    ReviewStage.POSTING_COMMENTS,
+                    (
+                        f"Posting consensus review to GitHub "
+                        f"({len(outcome.auto_post_findings)} auto-post, "
+                        f"{len(outcome.human_review_findings)} human review)."
+                    ),
+                    active_agents=[],
+                )
+            else:
+                progress.set_stage(
+                    review_id,
+                    ReviewStage.POSTING_COMMENTS,
+                    (
+                        f"Dashboard-only mode: skipping GitHub comment posting "
+                        f"({len(outcome.auto_post_findings)} ready_dashboard_only, "
+                        f"{len(outcome.human_review_findings)} human review)."
+                    ),
+                    active_agents=[],
+                )
 
         latency_seconds = time.monotonic() - started_at
         provisional_audit = build_consensus_audit_record(
@@ -366,33 +458,58 @@ class ReviewOrchestrator:
             token_budget_limit=self._settings.token_budget,
             transcript=transcript,
             outcome=outcome,
+            audit_id=review_id,
+            agent_results=agent_results_map,
+            included_files=list(parsed_context.budget_report.included_files),
+            publish_to_github=publish_to_github,
         )
 
-        audit_url = f"{self._settings.dashboard_base_url}/reviews/{provisional_audit.audit_id}/audit"
-        fulfillment = await active_commenter.post_consensus_review(
-            repo_full_name=job.repo_full_name,
-            pr_number=job.pr_number,
-            head_sha=job.head_sha,
-            outcome=outcome,
-            audit=provisional_audit,
-            model_used=self._settings.llm_model,
-            deterministic_seed=self._settings.llm_seed,
-            parsed_context=parsed_context,
-            budget_report=parsed_context.budget_report,
-            audit_url=audit_url,
-        )
-        session.comment_body = fulfillment.summary_body
-        session.inline_comments_posted = fulfillment.inline_comments_posted
+        if publish_to_github:
+            audit_url = f"{self._settings.dashboard_base_url}/reviews/{provisional_audit.audit_id}/audit"
+            fulfillment = await active_commenter.post_consensus_review(
+                repo_full_name=job.repo_full_name,
+                pr_number=job.pr_number,
+                head_sha=job.head_sha,
+                outcome=outcome,
+                audit=provisional_audit,
+                model_used=self._settings.llm_model,
+                deterministic_seed=self._settings.llm_seed,
+                parsed_context=parsed_context,
+                budget_report=parsed_context.budget_report,
+                audit_url=audit_url,
+            )
+            session.comment_body = fulfillment.summary_body
+            session.inline_comments_posted = fulfillment.inline_comments_posted
+            inline_posted = fulfillment.inline_comments_posted
+            used_fallback = fulfillment.used_fallback
+        else:
+            session.comment_body = ""
+            session.inline_comments_posted = 0
+            inline_posted = 0
+            used_fallback = False
 
         final_audit = provisional_audit.model_copy(
             update={
                 "latency_seconds": round(time.monotonic() - started_at, 3),
-                "inline_comments_posted": fulfillment.inline_comments_posted,
-                "used_inline_fallback": fulfillment.used_fallback,
+                "inline_comments_posted": inline_posted,
+                "used_inline_fallback": used_fallback,
             }
         )
         if self._audit_store is not None:
             self._audit_store.record_audit(final_audit)
+
+        if progress is not None and review_id is not None:
+            progress.set_stage(
+                review_id,
+                ReviewStage.COMPLETED,
+                (
+                    f"Completed in {final_audit.latency_seconds:.2f}s "
+                    f"({final_audit.debate_rounds_executed} round(s), "
+                    f"{final_audit.total_tokens_used:,} tokens)."
+                ),
+                active_agents=[],
+                audit_id=final_audit.audit_id,
+            )
 
         base_snapshot = session.build_multi_agent_result(
             model_used=self._settings.llm_model,

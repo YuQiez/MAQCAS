@@ -236,6 +236,23 @@ def _truncate_text_to_tokens(text: str, max_tokens: int) -> str:
     return "\n".join(kept_lines) + marker
 
 
+def _file_priority_key(entry: dict[str, Any]) -> tuple[int, str]:
+    """Prioritize high-risk executable Python source files ahead of tests/docs/config (Ch. 3.2)."""
+    filename = str(entry.get("filename", "")).strip()
+    lower = filename.lower()
+    is_test = lower.startswith("tests/") or "/tests/" in lower or PurePosixPath(lower).name.startswith("test_")
+    lang = detect_language(filename)
+    if lang == "python" and not is_test:
+        tier = 0
+    elif lang in ("sql", "shell", "dockerfile", "terraform", "javascript", "typescript", "php", "go", "java"):
+        tier = 1
+    elif lang == "python" and is_test:
+        tier = 2
+    else:
+        tier = 3
+    return (tier, filename)
+
+
 def normalize_and_budget_pr_files(
     repo_full_name: str,
     pr_number: int,
@@ -255,7 +272,7 @@ def normalize_and_budget_pr_files(
     available_diff_tokens = effective_budget - reserved_overhead_tokens
     contents_map = file_contents or {}
 
-    sorted_raw = sorted(raw_files, key=lambda item: str(item.get("filename", "")))
+    sorted_raw = sorted(raw_files, key=_file_priority_key)
     included_files_models: list[PullRequestFileDiff] = []
     included_names: list[str] = []
     omitted_names: list[str] = []

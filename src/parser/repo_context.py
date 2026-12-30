@@ -8,9 +8,10 @@ from datetime import datetime, timezone
 from pathlib import PurePosixPath
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from src.parser.github_client import GitHubClientProtocol
+from src.storage.sqlite_store import SQLiteStateStore
 
 MAX_TRACKED_PYTHON_PATHS = 200
 DEP_NAME_RE = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)")
@@ -48,7 +49,6 @@ def extract_dependencies_from_pyproject(toml_text: str) -> tuple[list[str], str]
                             if match:
                                 packages.add(match.group(1).lower())
 
-    # Poetry fallback
     tool = data.get("tool")
     if isinstance(tool, dict) and isinstance(tool.get("poetry"), dict):
         poetry_deps = tool["poetry"].get("dependencies")
@@ -72,7 +72,6 @@ def extract_dependencies_from_requirements(req_text: str) -> list[str]:
         line = raw_line.split("#", 1)[0].strip()
         if not line or line.startswith(("-", "git+", "http://", "https://", "file:")):
             continue
-        # Handle PEP 508 direct URL syntax: `pkg @ https://...` -> keep `pkg` only.
         line = line.split("@", 1)[0].strip()
         match = DEP_NAME_RE.match(line)
         if match:
@@ -81,9 +80,10 @@ def extract_dependencies_from_requirements(req_text: str) -> list[str]:
 
 
 class RepositoryContextProfile(BaseModel):
-    """Sanitized repository metadata injected into agent prompts (zero raw source code — CR_09)."""
+    """Sanitized repository metadata keyed by (repo_full_name, branch) — zero raw source (CR_09)."""
 
     repo_full_name: str = Field(..., pattern=r"^[^/]+/[^/]+$")
+    branch: str = Field(default="")
     default_branch: str = Field(default="main")
     python_files: list[str] = Field(default_factory=list)
     total_python_files: int = Field(default=0, ge=0)
@@ -93,8 +93,18 @@ class RepositoryContextProfile(BaseModel):
     has_pyproject: bool = Field(default=False)
     has_requirements: bool = Field(default=False)
     status: Literal["initialized"] = "initialized"
+    access_mode: Literal["writable", "read_only_public"] = "writable"
+    is_external: bool = Field(default=False)
     webhook_ready: bool = Field(default=False)
     initialized_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+    @model_validator(mode="after")
+    def _sync_branch_fields(self) -> RepositoryContextProfile:
+        if not self.branch:
+            self.branch = self.default_branch or "main"
+        if not self.default_branch:
+            self.default_branch = self.branch
+        return self
 
     def to_prompt_summary(self) -> str:
         """Render a compact, non-PII, source-free context block for MACQAS agents."""
@@ -102,7 +112,7 @@ class RepositoryContextProfile(BaseModel):
         pkgs_str = ", ".join(self.top_level_packages[:15]) if self.top_level_packages else "root"
         sample_paths = ", ".join(self.python_files[:25]) if self.python_files else "none"
         return (
-            f"Repository: {self.repo_full_name} (default_branch={self.default_branch})\n"
+            f"Repository: {self.repo_full_name} (branch={self.branch})\n"
             f"Python Version Spec: {self.python_requires or 'unspecified'} | "
             f"Total Python Files: {self.total_python_files}\n"
             f"Top-Level Packages/Dirs: {pkgs_str}\n"
@@ -112,24 +122,71 @@ class RepositoryContextProfile(BaseModel):
 
 
 class RepositoryContextStore:
-    """In-memory store holding sanitized RepositoryContextProfile records (no raw code/tokens)."""
+    """Repository context store supporting in-memory or persistent SQLite storage keyed by (repo, branch)."""
 
-    def __init__(self) -> None:
-        self._profiles: dict[str, RepositoryContextProfile] = {}
+    def __init__(self, sqlite_store: SQLiteStateStore | None = None) -> None:
+        self._sqlite = sqlite_store
+        self._profiles: dict[tuple[str, str], RepositoryContextProfile] = {}
 
     def upsert(self, profile: RepositoryContextProfile) -> RepositoryContextProfile:
-        self._profiles[profile.repo_full_name.lower()] = profile
+        key = (profile.repo_full_name.lower(), profile.branch)
+        self._profiles[key] = profile
+        if self._sqlite is not None:
+            self._sqlite.upsert_repo_profile(
+                repo_full_name=profile.repo_full_name,
+                branch=profile.branch,
+                initialized_at=profile.initialized_at.isoformat(),
+                payload=profile.model_dump(mode="json"),
+            )
         return profile
 
-    def get(self, repo_full_name: str) -> RepositoryContextProfile | None:
-        return self._profiles.get(repo_full_name.lower())
+    def get(
+        self,
+        repo_full_name: str,
+        branch: str | None = None,
+    ) -> RepositoryContextProfile | None:
+        if self._sqlite is not None:
+            raw = self._sqlite.get_repo_profile(repo_full_name, branch=branch)
+            return RepositoryContextProfile.model_validate(raw) if raw else None
 
-    def list_all(self) -> list[RepositoryContextProfile]:
-        return sorted(
-            self._profiles.values(),
-            key=lambda p: p.initialized_at,
-            reverse=True,
-        )
+        repo_key = repo_full_name.lower()
+        if branch:
+            return self._profiles.get((repo_key, branch))
+        matches = [p for (rk, _), p in self._profiles.items() if rk == repo_key]
+        if not matches:
+            return None
+        return max(matches, key=lambda p: p.initialized_at)
+
+    def list_all(self, repo_full_name: str | None = None) -> list[RepositoryContextProfile]:
+        if self._sqlite is not None:
+            return [
+                RepositoryContextProfile.model_validate(raw)
+                for raw in self._sqlite.list_repo_profiles(repo_full_name=repo_full_name)
+            ]
+
+        items = list(self._profiles.values())
+        if repo_full_name:
+            rk = repo_full_name.lower()
+            items = [p for p in items if p.repo_full_name.lower() == rk]
+        return sorted(items, key=lambda p: p.initialized_at, reverse=True)
+
+    def delete(self, repo_full_name: str, branch: str | None = None) -> int:
+        repo_key = repo_full_name.lower()
+        removed = 0
+        if branch:
+            if (repo_key, branch) in self._profiles:
+                del self._profiles[(repo_key, branch)]
+                removed = 1
+        else:
+            keys_to_delete = [k for k in self._profiles if k[0] == repo_key]
+            for k in keys_to_delete:
+                del self._profiles[k]
+            removed = len(keys_to_delete)
+
+        if self._sqlite is not None:
+            sqlite_removed = self._sqlite.delete_repo_profile(repo_full_name, branch=branch)
+            removed = max(removed, sqlite_removed)
+        return removed
 
 
 async def initialize_repository_profile(
@@ -137,8 +194,10 @@ async def initialize_repository_profile(
     default_branch: str,
     github_client: GitHubClientProtocol,
     webhook_ready: bool = False,
+    access_mode: Literal["writable", "read_only_public"] = "writable",
+    is_external: bool = False,
 ) -> RepositoryContextProfile:
-    """Inspect repo tree and dependency manifests via GitHub REST API only (CR_09)."""
+    """Inspect repo tree and dependency manifests at `default_branch` via GitHub REST API only (CR_09)."""
     tree_entries = await github_client.get_repo_tree(repo_full_name, default_branch)
 
     py_paths: list[str] = []
@@ -167,7 +226,6 @@ async def initialize_repository_profile(
     dependencies: set[str] = set()
     python_requires = ""
 
-    # Read manifest files transiently in memory, extract package names only, then discard raw text.
     raw_pyproject: str | None = None
     raw_requirements: str | None = None
     try:
@@ -195,6 +253,7 @@ async def initialize_repository_profile(
 
     return RepositoryContextProfile(
         repo_full_name=repo_full_name,
+        branch=default_branch,
         default_branch=default_branch,
         python_files=py_paths[:MAX_TRACKED_PYTHON_PATHS],
         total_python_files=len(py_paths),
@@ -203,5 +262,7 @@ async def initialize_repository_profile(
         python_requires=python_requires,
         has_pyproject=has_pyproject,
         has_requirements=has_requirements,
-        webhook_ready=webhook_ready,
+        access_mode=access_mode,
+        is_external=is_external,
+        webhook_ready=False if access_mode == "read_only_public" else webhook_ready,
     )

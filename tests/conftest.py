@@ -193,6 +193,7 @@ def test_settings() -> MACQASSettings:
         github_token=SecretStr("test-github-token"),
         github_webhook_secret=SecretStr(TEST_WEBHOOK_SECRET),
         macqas_internal_api_token=SecretStr("macqas-dev-internal-token"),
+        macqas_state_db_path=":memory:",
         enable_background_worker=False,
     )
 

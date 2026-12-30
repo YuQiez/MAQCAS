@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import sqlite3
+from pathlib import Path
 from typing import Any
 
 import httpx
+import pytest
 
 from src.agents.clean_code_agent import CleanCodeAgent
 from src.agents.performance_agent import PerformanceAgent
@@ -29,8 +33,10 @@ from src.fulfillment.commenter import GitHubCommenter
 from src.ingestion.queue import InMemoryReviewQueue
 from src.main import create_app
 from src.orchestrator.debate import DebateEngine
+from src.orchestrator.progress import ReviewProgressStore
 from src.orchestrator.runner import ReviewOrchestrator
-from src.parser.repo_context import RepositoryContextStore
+from src.parser.repo_context import RepositoryContextStore, initialize_repository_profile
+from src.storage.sqlite_store import SQLiteStateStore
 from tests.conftest import (
     SAMPLE_VULNERABLE_PATCH,
     SAMPLE_VULNERABLE_PYTHON_SOURCE,
@@ -215,6 +221,8 @@ async def test_internal_api_rejects_missing_and_invalid_bearer_tokens(
                 "/api/v1/dashboard/hub",
                 "/api/v1/repos",
                 "/api/v1/reviews/audit-1/audit",
+                "/api/v1/reviews/audit-1/progress",
+                "/api/v1/repos/acme/payments-api/prs/42/progress",
                 "/api/v1/observability",
                 "/api/v1/config/consensus",
             ):
@@ -324,6 +332,7 @@ async def test_repo_initialize_context_injection_on_demand_review_and_finding_ac
     )
     audit_store = AuditStore()
     repo_store = RepositoryContextStore()
+    progress_store = ReviewProgressStore()
     consensus_cfg = ConsensusConfig()
 
     orchestrator = ReviewOrchestrator(
@@ -343,6 +352,7 @@ async def test_repo_initialize_context_injection_on_demand_review_and_finding_ac
         ),
         audit_store=audit_store,
         repo_store=repo_store,
+        progress_store=progress_store,
         commenter=GitHubCommenter(github_client=mock_github),
     )
 
@@ -352,18 +362,20 @@ async def test_repo_initialize_context_injection_on_demand_review_and_finding_ac
         orchestrator=orchestrator,
         audit_store=audit_store,
         repo_store=repo_store,
+        progress_store=progress_store,
         github_client=mock_github,
     )
 
     async with app.router.lifespan_context(app):
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-            # 1. Initialize repo via REST API (CR_09: zero raw source, zero OAuth token persisted)
+            # 1. Initialize repo on two branches via REST API (CR_09: zero raw source, zero OAuth token persisted)
             init_resp = await client.post(
                 "/api/v1/repos/initialize",
                 headers=_auth_headers(),
                 json={
                     "repo_full_name": "acme/payments-api",
+                    "branch": "main",
                     "default_branch": "main",
                     "github_access_token": "gho_ephemeral_user_token_never_stored",
                 },
@@ -371,6 +383,7 @@ async def test_repo_initialize_context_injection_on_demand_review_and_finding_ac
             assert init_resp.status_code == 200
             profile = init_resp.json()
             assert profile["repo_full_name"] == "acme/payments-api"
+            assert profile["branch"] == "main"
             assert profile["status"] == "initialized"
             assert profile["total_python_files"] == 3
             assert "fastapi" in profile["dependencies"]
@@ -381,30 +394,142 @@ async def test_repo_initialize_context_injection_on_demand_review_and_finding_ac
             assert "ghp_secret_should_never_be_stored" not in dumped_profile
             assert "SELECT id, email" not in dumped_profile
 
-            # Verify GET /api/v1/repos and GET /api/v1/repos/{owner}/{repo}
-            repos_list = (await client.get("/api/v1/repos", headers=_auth_headers())).json()
-            assert len(repos_list) == 1
+            init_dev = await client.post(
+                "/api/v1/repos/initialize",
+                headers=_auth_headers(),
+                json={
+                    "repo_full_name": "acme/payments-api",
+                    "branch": "develop",
+                },
+            )
+            assert init_dev.status_code == 200
+            assert init_dev.json()["branch"] == "develop"
+
+            # Verify GET /api/v1/repos?repo= and branch-scoped GET /api/v1/repos/{owner}/{repo}?branch=
+            repos_list = (
+                await client.get(
+                    "/api/v1/repos",
+                    params={"repo": "acme/payments-api"},
+                    headers=_auth_headers(),
+                )
+            ).json()
+            assert len(repos_list) == 2
+            assert {r["branch"] for r in repos_list} == {"main", "develop"}
+
             single_repo = (
-                await client.get("/api/v1/repos/acme/payments-api", headers=_auth_headers())
+                await client.get(
+                    "/api/v1/repos/acme/payments-api",
+                    params={"branch": "develop"},
+                    headers=_auth_headers(),
+                )
             ).json()
             assert single_repo["repo_full_name"] == "acme/payments-api"
+            assert single_repo["branch"] == "develop"
             assert (
                 await client.get("/api/v1/repos/acme/unknown-repo", headers=_auth_headers())
             ).status_code == 404
 
-            # 2. Trigger on-demand consensus review for PR #42
+            # 2. Trigger async on-demand consensus review for PR #42 (returns 202 queued immediately)
             review_resp = await client.post(
                 "/api/v1/repos/acme/payments-api/prs/42/review",
                 headers=_auth_headers(),
-                json={"github_access_token": "gho_ephemeral_user_token_never_stored"},
+                json={
+                    "branch": "main",
+                    "github_access_token": "gho_ephemeral_user_token_never_stored",
+                },
             )
-            assert review_resp.status_code == 200
-            audit_data = review_resp.json()
+            assert review_resp.status_code == 202
+            queued = review_resp.json()
+            assert queued["status"] == "queued"
+            review_id = queued["review_id"]
+            assert review_id
+
+            # Poll live progress endpoint until background task completes
+            progress_data: dict[str, Any] = {}
+            for _ in range(100):
+                prog_resp = await client.get(
+                    f"/api/v1/reviews/{review_id}/progress",
+                    headers=_auth_headers(),
+                )
+                assert prog_resp.status_code == 200
+                progress_data = prog_resp.json()
+                if progress_data["stage"] in ("completed", "failed"):
+                    break
+                await asyncio.sleep(0.01)
+
+            assert progress_data["stage"] == "completed", f"Unexpected progress: {progress_data}"
+            assert progress_data["percentage"] == 100
+            assert progress_data["step_index"] == 5
+            assert progress_data["audit_id"] == review_id
+            event_stages = {ev["stage"] for ev in progress_data["events"]}
+            assert "round_1_analysis" in event_stages
+            assert "consensus_voting" in event_stages
+            assert "completed" in event_stages
+
+            # PR-scoped progress endpoint returns latest snapshot for PR #42
+            pr_prog_resp = await client.get(
+                "/api/v1/repos/acme/payments-api/prs/42/progress",
+                headers=_auth_headers(),
+            )
+            assert pr_prog_resp.status_code == 200
+            assert pr_prog_resp.json()["review_id"] == review_id
+            assert pr_prog_resp.json()["stage"] == "completed"
+
+            # Fetch full structured debate audit payload
+            audit_resp = await client.get(
+                f"/api/v1/reviews/{review_id}/audit",
+                headers=_auth_headers(),
+            )
+            assert audit_resp.status_code == 200
+            audit_data = audit_resp.json()
             assert audit_data["repo_full_name"] == "acme/payments-api"
             assert audit_data["pr_number"] == 42
             assert audit_data["auto_posted_count"] == 1
             assert audit_data["human_review_count"] == 1
             assert audit_data["total_tokens_used"] <= 100_000
+
+            # Full structured readable debate transcript fields
+            assert len(audit_data["round_1"]) >= 2
+            first_r1 = audit_data["round_1"][0]
+            assert first_r1["agent_role"] in ("security", "performance", "clean_code")
+            assert first_r1["title"]
+            assert first_r1["file_path"] == "app/repositories/user_repo.py"
+            assert first_r1["line_start"] >= 1
+
+            assert len(audit_data["cross_examination"]) >= 1
+            first_ce = audit_data["cross_examination"][0]
+            assert first_ce["speaker_agent"] in ("security", "performance", "clean_code")
+            assert first_ce["target_claim_id"]
+            assert first_ce["stance"] in ("corroborate", "rebut", "refine")
+            assert "confidence_delta" in first_ce
+
+            assert len(audit_data["consensus"]) == len(audit_data["decisions"])
+            assert len(audit_data["meta_arbitration"]) == 1
+            assert audit_data["meta_arbitration"][0]["verdict"] == "accept"
+            assert audit_data["meta_arbitration"][0]["rationale"]
+
+            # PR Overview & All-Agent Final Comments (3 core agents + Meta-Agent since arbitration triggered)
+            overview = audit_data["pr_overview"]
+            assert overview["overall_verdict"] == "changes_requested"
+            assert overview["risk_level"] == "high"
+            assert overview["summary"]
+            assert len(overview["key_highlights"]) >= 2
+
+            final_comments = audit_data["agent_final_comments"]
+            assert [c["agent"] for c in final_comments] == [
+                "security",
+                "performance",
+                "clean_code",
+                "meta_agent",
+            ]
+            for fc in final_comments:
+                assert fc["stance"] in ("approve", "comment", "request_changes")
+                assert fc["final_comment"]
+                assert 0.0 <= fc["confidence"] <= 1.0
+            clean_comment = next(c for c in final_comments if c["agent"] == "clean_code")
+            assert clean_comment["issues_raised"] == 1
+            assert clean_comment["final_comment"]
+
             # Verify Repository Context Profile was injected into Round 1 agent prompts!
             assert any("Repository Context Profile:" in req.user_prompt for req in mock_llm.requests)
             assert any("fastapi" in req.user_prompt for req in mock_llm.requests)
@@ -433,6 +558,416 @@ async def test_repo_initialize_context_injection_on_demand_review_and_finding_ac
             assert dismiss_resp.status_code == 200
             assert dismiss_resp.json()["status"] == "dismissed"
             assert dismiss_resp.json()["finding"]["human_action_status"] == "dismissed"
+
+
+async def test_sqlite_persistence_survives_simulated_restart_and_enforces_cr09(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "subdir" / "macqas_state.db"
+    mock_github = RepoCapableMockGitHubClient()
+
+    # Boot 1: initialize two branches and save an audit record
+    store_boot_1 = SQLiteStateStore(db_path)
+    repo_store_1 = RepositoryContextStore(sqlite_store=store_boot_1)
+    audit_store_1 = AuditStore(sqlite_store=store_boot_1)
+
+    prof_main = await initialize_repository_profile(
+        repo_full_name="acme/payments-api",
+        default_branch="main",
+        github_client=mock_github,
+        webhook_ready=True,
+    )
+    prof_dev = await initialize_repository_profile(
+        repo_full_name="acme/payments-api",
+        default_branch="develop",
+        github_client=mock_github,
+        webhook_ready=True,
+    )
+    repo_store_1.upsert(prof_main)
+    repo_store_1.upsert(prof_dev)
+
+    sample_audit = _seed_sample_audit(audit_id="audit-persist-1", repo_full_name="acme/payments-api")
+    audit_store_1.record_audit(sample_audit)
+    audit_store_1.update_finding_action(
+        audit_id="audit-persist-1",
+        finding_id="cluster-1",
+        action_status="approved_posted",
+        note="Verified after restart.",
+    )
+
+    # CR_09 guard: SQLiteStateStore refuses forbidden raw-source or token keys
+    with pytest.raises(ValueError, match="CR_09"):
+        store_boot_1.upsert_repo_profile(
+            "acme/payments-api",
+            "main",
+            "2026-12-30T00:00:00+00:00",
+            {"repo_full_name": "acme/payments-api", "raw_files": ["secret code"]},
+        )
+
+    store_boot_1.close()
+
+    # Boot 2: fresh store instances reading the exact same SQLite file
+    store_boot_2 = SQLiteStateStore(db_path)
+    repo_store_2 = RepositoryContextStore(sqlite_store=store_boot_2)
+    audit_store_2 = AuditStore(sqlite_store=store_boot_2)
+
+    reloaded_all = repo_store_2.list_all(repo_full_name="acme/payments-api")
+    assert len(reloaded_all) == 2
+    assert {p.branch for p in reloaded_all} == {"main", "develop"}
+
+    reloaded_dev = repo_store_2.get("acme/payments-api", branch="develop")
+    assert reloaded_dev is not None
+    assert reloaded_dev.branch == "develop"
+    assert "fastapi" in reloaded_dev.dependencies
+
+    reloaded_audit = audit_store_2.get_audit("audit-persist-1")
+    assert reloaded_audit is not None
+    assert reloaded_audit.repo_full_name == "acme/payments-api"
+    assert reloaded_audit.decisions[0].human_action_status == "approved_posted"
+    store_boot_2.close()
+
+    # Inspect raw SQLite rows directly to guarantee CR_09 compliance (zero raw source / secrets)
+    conn = sqlite3.connect(str(db_path))
+    try:
+        all_rows_text = ""
+        for table in ("initialized_repos", "consensus_audits", "webhook_events"):
+            rows = conn.execute(f"SELECT * FROM {table}").fetchall()
+            all_rows_text += json.dumps(rows)
+        assert "SELECT id, email" not in all_rows_text
+        assert "class UserRepository" not in all_rows_text
+        assert "ghp_secret" not in all_rows_text
+        assert "gho_" not in all_rows_text
+    finally:
+        conn.close()
+
+
+def test_clean_pr_audit_emits_ready_overview_all_three_agent_comments_and_scrubs_pii() -> None:
+    from src.agents.schemas import AgentReviewResult, DebateRoundRecord, DebateTranscript
+    from src.consensus.audit import build_consensus_audit_record
+    from src.consensus.engine import ConsensusOutcome
+
+    transcript = DebateTranscript(
+        rounds=[
+            DebateRoundRecord(
+                round_number=1,
+                new_claims=[],
+                responses=[],
+                max_confidence_shift=0.0,
+                tokens_estimated=1_200,
+                converged=True,
+                convergence_reason="No claims raised in Round 1.",
+            )
+        ],
+        final_claims=[],
+        all_responses=[],
+        total_tokens_estimated=1_200,
+        converged=True,
+        convergence_reason="No claims raised in Round 1.",
+        rounds_executed=1,
+    )
+    agent_results = {
+        AgentRole.SECURITY: AgentReviewResult(
+            agent_role=AgentRole.SECURITY,
+            summary="No OWASP issues; scrubbed alice@example.com and ghp_secret1234567890abcd.",
+            findings=[],
+        ),
+        AgentRole.PERFORMANCE: AgentReviewResult(
+            agent_role=AgentRole.PERFORMANCE,
+            summary="Performance review completed.",
+            findings=[],
+        ),
+        AgentRole.CLEAN_CODE: AgentReviewResult(
+            agent_role=AgentRole.CLEAN_CODE,
+            summary="Clean code review completed.",
+            findings=[],
+        ),
+    }
+
+    audit = build_consensus_audit_record(
+        job_id="job-clean-1",
+        repo_full_name="acme/payments-api",
+        pr_number=99,
+        head_sha="1111111abcdef",
+        pr_title="Add helper docstring",
+        latency_seconds=4.2,
+        token_budget_limit=100_000,
+        transcript=transcript,
+        outcome=ConsensusOutcome(),
+        agent_results=agent_results,
+        included_files=["app/helpers.py"],
+    )
+
+    assert audit.pr_overview.overall_verdict == "ready_to_merge"
+    assert audit.pr_overview.risk_level == "low"
+    assert "app/helpers.py" in " ".join(audit.pr_overview.key_highlights)
+
+    assert [c.agent for c in audit.agent_final_comments] == [
+        "security",
+        "performance",
+        "clean_code",
+    ]
+    assert all(c.stance == "approve" for c in audit.agent_final_comments)
+    assert all(c.issues_raised == 0 for c in audit.agent_final_comments)
+    assert all(len(c.final_comment) > 20 for c in audit.agent_final_comments)
+
+    dumped = json.dumps(audit.model_dump(mode="json"))
+    assert "alice@example.com" not in dumped
+    assert "ghp_secret1234567890abcd" not in dumped
+
+
+async def test_public_external_repo_persists_read_only_dry_run_review_and_delete(
+    test_settings: MACQASSettings,
+    memory_queue: InMemoryReviewQueue,
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "public_repos_state.db"
+    sqlite_store = SQLiteStateStore(db_path)
+    audit_store = AuditStore(sqlite_store=sqlite_store)
+    repo_store = RepositoryContextStore(sqlite_store=sqlite_store)
+    progress_store = ReviewProgressStore()
+    mock_github = RepoCapableMockGitHubClient()
+    mock_llm = ScriptedDebateLLMClient(
+        cross_exam_mode="split_for_meta_arbitration",
+        meta_verdict="accept",
+        meta_confidence=0.89,
+    )
+    consensus_cfg = ConsensusConfig()
+
+    orchestrator = ReviewOrchestrator(
+        settings=test_settings,
+        github_client=mock_github,
+        security_agent=SecurityAgent(llm_client=mock_llm, settings=test_settings),
+        performance_agent=PerformanceAgent(llm_client=mock_llm, settings=test_settings),
+        clean_code_agent=CleanCodeAgent(llm_client=mock_llm, settings=test_settings),
+        debate_engine=DebateEngine(
+            max_rounds=consensus_cfg.max_debate_rounds,
+            confidence_shift_threshold=consensus_cfg.convergence_confidence_delta,
+            token_budget=test_settings.token_budget,
+        ),
+        consensus_engine=ConsensusEngine(
+            config=consensus_cfg,
+            meta_agent=MetaAgent(llm_client=mock_llm, settings=test_settings),
+        ),
+        audit_store=audit_store,
+        repo_store=repo_store,
+        progress_store=progress_store,
+        commenter=GitHubCommenter(github_client=mock_github),
+    )
+
+    app = create_app(
+        settings=test_settings,
+        queue=memory_queue,
+        orchestrator=orchestrator,
+        audit_store=audit_store,
+        repo_store=repo_store,
+        progress_store=progress_store,
+        github_client=mock_github,
+    )
+
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            # 1. Initialize external public repo as read_only_public
+            init_resp = await client.post(
+                "/api/v1/repos/initialize",
+                headers=_auth_headers(),
+                json={
+                    "repo_full_name": "pallets/flask",
+                    "branch": "main",
+                    "access_mode": "read_only_public",
+                    "is_external": True,
+                    "github_access_token": "gho_public_rate_limit_token_never_stored",
+                },
+            )
+            assert init_resp.status_code == 200
+            profile = init_resp.json()
+            assert profile["access_mode"] == "read_only_public"
+            assert profile["is_external"] is True
+            assert profile["webhook_ready"] is False
+            assert "gho_public_rate_limit_token_never_stored" not in json.dumps(profile)
+
+            # 2. Trigger review with publish_to_github omitted (auto-defaults to False for read_only_public)
+            review_resp = await client.post(
+                "/api/v1/repos/pallets/flask/prs/101/review",
+                headers=_auth_headers(),
+                json={
+                    "branch": "main",
+                    "publish_to_github": False,
+                    "github_access_token": "gho_public_rate_limit_token_never_stored",
+                },
+            )
+            assert review_resp.status_code == 202
+            queued = review_resp.json()
+            assert queued["publish_to_github"] is False
+            review_id = queued["review_id"]
+
+            progress_data: dict[str, Any] = {}
+            for _ in range(100):
+                prog = await client.get(
+                    f"/api/v1/reviews/{review_id}/progress",
+                    headers=_auth_headers(),
+                )
+                assert prog.status_code == 200
+                progress_data = prog.json()
+                if progress_data["stage"] in ("completed", "failed"):
+                    break
+                await asyncio.sleep(0.01)
+
+            assert progress_data["stage"] == "completed"
+            # Zero GitHub comments or reviews posted!
+            assert len(mock_github.posted_reviews) == 0
+            assert len(mock_github.posted_comments) == 0
+
+            # Full consensus audit saved with ready_dashboard_only markers
+            audit_data = (
+                await client.get(f"/api/v1/reviews/{review_id}/audit", headers=_auth_headers())
+            ).json()
+            assert audit_data["publish_to_github"] is False
+            assert audit_data["final_routing_outcome"] == "ready_dashboard_only"
+            assert audit_data["inline_comments_posted"] == 0
+            assert audit_data["pr_overview"]["overall_verdict"] == "changes_requested"
+            assert len(audit_data["agent_final_comments"]) == 4
+            auto_decisions = [d for d in audit_data["decisions"] if d["routing"] == "auto_post_inline"]
+            assert len(auto_decisions) == 1
+            assert auto_decisions[0]["human_action_status"] == "ready_dashboard_only"
+
+            # 3. Verify persistence across simulated restart before deleting
+            sqlite_store_reloaded = SQLiteStateStore(db_path)
+            repo_store_reloaded = RepositoryContextStore(sqlite_store=sqlite_store_reloaded)
+            persisted = repo_store_reloaded.get("pallets/flask", branch="main")
+            assert persisted is not None
+            assert persisted.access_mode == "read_only_public"
+            assert persisted.is_external is True
+            sqlite_store_reloaded.close()
+
+            # 4. DELETE /api/v1/repos/{owner}/{repo} removes external repo cleanly
+            del_resp = await client.delete(
+                "/api/v1/repos/pallets/flask",
+                headers=_auth_headers(),
+            )
+            assert del_resp.status_code == 200
+            assert del_resp.json()["status"] == "removed"
+            assert del_resp.json()["deleted_count"] == 1
+            assert (
+                await client.get("/api/v1/repos/pallets/flask", headers=_auth_headers())
+            ).status_code == 404
+
+    sqlite_store.close()
+
+
+def test_agent_final_comments_and_overview_strip_raw_json_and_fenced_blocks() -> None:
+    from src.agents.schemas import AgentReviewResult, DebateRoundRecord, DebateTranscript
+    from src.consensus.audit import (
+        AuditAgentFinalComment,
+        AuditPROverview,
+        build_consensus_audit_record,
+    )
+    from src.consensus.engine import ConsensusOutcome
+
+    # 1. Direct AuditAgentFinalComment sanitization on raw JSON string & ```json fenced string
+    raw_json_comment = AuditAgentFinalComment(
+        agent="security",
+        stance="approve",
+        final_comment=(
+            '{"final_comment": "No SQL injection or auth bypass issues found.", '
+            '"points": ["All SQL queries use parameterized placeholders.", "Auth middleware verified."]}'
+        ),
+        issues_raised=0,
+        confidence=0.95,
+    )
+    fenced_json_comment = AuditAgentFinalComment(
+        agent="performance",
+        stance="comment",
+        final_comment=(
+            '```json\n{"summary": "Nested loop in sync_orders() causes O(n^2) lookup on line 42.", '
+            '"key_points": ["Convert existing_ids list to a set.", "Avoid blocking sleep in async handler."]}\n```'
+        ),
+        issues_raised=1,
+        confidence=0.84,
+    )
+    dict_overview = AuditPROverview(
+        summary='```json\n{"summary": "Clean refactor with one performance optimization opportunity."}\n```',
+        overall_verdict="needs_minor_fixes",
+        risk_level="medium",
+        key_highlights=['{"message": "Reviewed app/services/orders.py cleanly."}'],
+    )
+
+    for item in (raw_json_comment, fenced_json_comment):
+        assert "{" not in item.final_comment
+        assert "}" not in item.final_comment
+        assert "```" not in item.final_comment
+        assert '"final_comment":' not in item.final_comment
+        assert '"summary":' not in item.final_comment
+        assert len(item.key_points) >= 2
+        for pt in item.key_points:
+            assert "{" not in pt and "}" not in pt and "```" not in pt
+
+    assert raw_json_comment.final_comment == "No SQL injection or auth bypass issues found."
+    assert "All SQL queries use parameterized placeholders." in raw_json_comment.key_points
+    assert "O(n^2) lookup on line 42" in fenced_json_comment.final_comment
+    assert "Convert existing_ids list to a set." in fenced_json_comment.key_points
+
+    assert dict_overview.summary == "Clean refactor with one performance optimization opportunity."
+    assert "{" not in dict_overview.summary and "```" not in dict_overview.summary
+    assert dict_overview.key_highlights == ["Reviewed app/services/orders.py cleanly."]
+
+    # 2. End-to-end build_consensus_audit_record with raw JSON / fenced summaries from LLM agents
+    transcript = DebateTranscript(
+        rounds=[
+            DebateRoundRecord(
+                round_number=1,
+                new_claims=[],
+                responses=[],
+                max_confidence_shift=0.0,
+                tokens_estimated=900,
+                converged=True,
+                convergence_reason="No claims raised in Round 1.",
+            )
+        ],
+        final_claims=[],
+        all_responses=[],
+        total_tokens_estimated=900,
+        converged=True,
+        convergence_reason="No claims raised in Round 1.",
+        rounds_executed=1,
+    )
+    agent_results = {
+        AgentRole.SECURITY: AgentReviewResult(
+            agent_role=AgentRole.SECURITY,
+            summary='```json\n{"final_comment": "No OWASP issues found.", "points": ["No injection vectors."]}\n```',
+            findings=[],
+        ),
+        AgentRole.PERFORMANCE: AgentReviewResult(
+            agent_role=AgentRole.PERFORMANCE,
+            summary='{"summary": "No O(n^2) bottlenecks found.", "points": ["Async I/O verified."]}',
+            findings=[],
+        ),
+        AgentRole.CLEAN_CODE: AgentReviewResult(
+            agent_role=AgentRole.CLEAN_CODE,
+            summary="Clean code review completed.",
+            findings=[],
+        ),
+    }
+    audit = build_consensus_audit_record(
+        job_id="job-json-strip",
+        repo_full_name="acme/payments-api",
+        pr_number=77,
+        head_sha="abcdef012345",
+        pr_title="Cleanup handlers",
+        latency_seconds=2.5,
+        token_budget_limit=100_000,
+        transcript=transcript,
+        outcome=ConsensusOutcome(),
+        agent_results=agent_results,
+    )
+    for fc in audit.agent_final_comments:
+        assert "{" not in fc.final_comment
+        assert "}" not in fc.final_comment
+        assert "```" not in fc.final_comment
+        assert '"final_comment":' not in fc.final_comment
+        assert len(fc.key_points) >= 1
+        for pt in fc.key_points:
+            assert "{" not in pt and "}" not in pt and "```" not in pt
 
 
 async def test_internal_consensus_config_validates_personas_and_blocks_secrets_cr06(

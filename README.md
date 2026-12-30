@@ -25,7 +25,7 @@ GitHub Pull Request Webhooks (HMAC-SHA256)          Human Developers & Project L
 
 - **GitHub Pull Requests Only (`CR_02`):** Listens for `pull_request` webhooks (`opened`, `synchronize`, `reopened`) verified via HMAC-SHA256 (`X-Hub-Signature-256`) with `X-GitHub-Delivery` idempotency deduplication, and supports on-demand PR reviews and human-initiated GitHub PR actions via the GitHub REST API (`contents:read`, `pull_requests:write`, user OAuth `read:user repo`). No local repository cloning and no dynamic code execution (`CR_04`).
 - **Deterministic Inference (`CR_03`):** All LLM calls execute with `temperature = 0.0`, greedy decoding (`do_sample = false`), and fixed random seeds (`seed = 42`), supporting both OpenAI-compatible commercial APIs and local Ollama endpoints (`LLM_PROVIDER=ollama`).
-- **Repository Context Initialization (`CR_09`):** Initializes a repository via GitHub's Git Trees and manifest REST endpoints to capture only `.py` file paths, package layout, and dependency names from `pyproject.toml`/`requirements.txt`—never storing raw `.py` source code or user OAuth tokens. This sanitized profile is injected into Security, Performance, and Clean Code agent prompts.
+- **Branch-Scoped Repository Initialization & SQLite Persistence (`CR_09`):** Initializes any `(owner/repo, branch)` via GitHub's Git Trees and manifest REST endpoints to capture only `.py` file paths, package layout, and dependency names from `pyproject.toml`/`requirements.txt`—never storing raw `.py` source code, raw diffs, or user OAuth tokens. Sanitized repository profiles and scrubbed audit/debate records persist across FastAPI and Docker restarts in SQLite (`MACQAS_STATE_DB_PATH`, default `data/macqas_state.db`, mounted via `./data:/app/data`).
 - **Multi-Agent Debate & Hybrid Consensus:**
   - **Round 1 (Independent Analysis):** `SecurityAgent` (OWASP Top 10 / CWE), `PerformanceAgent`, and `CleanCodeAgent` analyze normalized diff hunks, static Python AST scopes, and the sanitized repository context profile concurrently.
   - **Round 2+ (Cross-Examination):** Broadcasts peer claims for structured JSON corroborations, rebuttals, and counter-evidence, converging when no new claims/rebuttals appear OR max confidence shift `<= 0.1` (hard-capped at **3 rounds**).
@@ -42,12 +42,14 @@ All internal dashboard endpoints require `Authorization: Bearer <MACQAS_INTERNAL
 
 | Endpoint | Method | Description |
 | :--- | :--- | :--- |
-| `/api/v1/repos/initialize` | `POST` | Initialize a GitHub repo via REST API into a sanitized `RepositoryContextProfile` (no raw source or OAuth token persisted). |
-| `/api/v1/repos` | `GET` | List all initialized repositories and their sanitized Python stack context. |
-| `/api/v1/repos/{owner}/{repo}` | `GET` | Retrieve a single repository's sanitized context profile. |
+| `/api/v1/repos/initialize` | `POST` | Initialize a GitHub `(repo, branch)` via REST API into a persistent sanitized `RepositoryContextProfile` in SQLite (no raw source or OAuth token persisted). |
+| `/api/v1/repos` | `GET` | List initialized repositories/branches and their sanitized Python stack context (supports `?repo=owner/repo`). |
+| `/api/v1/repos/{owner}/{repo}` | `GET` | Retrieve a single repository's sanitized context profile (supports `?branch=<name>`). |
 | `/api/v1/dashboard/hub` | `GET` | Webhook listener status, active concurrency (`/ 50`), median/p95 latency, PRs analyzed today, webhook feed, and recent PRs (supports `?repo=owner/repo`). |
-| `/api/v1/repos/{owner}/{repo}/prs/{pr_number}/review` | `POST` | Trigger or re-run a full multi-agent consensus review on demand for an existing PR. |
-| `/api/v1/reviews/{review_id}/audit` | `GET` | Non-PII, diff-scrubbed PR header, verdict summary, line-level comment map, debate transcript, and conditional Meta-Agent arbitration rationale. |
+| `/api/v1/repos/{owner}/{repo}/prs/{pr_number}/review` | `POST` | Launch an asynchronous multi-agent consensus review (`202 Accepted` with `review_id`) for live progress streaming. |
+| `/api/v1/reviews/{review_id}/progress` | `GET` | Live review stage (`queued` → `completed`/`failed`), step index, percentage, active agents, elapsed seconds, and live debate events. |
+| `/api/v1/repos/{owner}/{repo}/prs/{pr_number}/progress` | `GET` | Latest active or recently completed review progress snapshot for a specific PR. |
+| `/api/v1/reviews/{review_id}/audit` | `GET` | Non-PII, diff-scrubbed PR header, full readable debate transcript (`round_1`, `cross_examination`, `consensus`, `meta_arbitration`), and verdict summary. |
 | `/api/v1/reviews/{review_id}/findings/{finding_id}/post` | `POST` | Approve a `0.5–0.8` human-review finding and post it to GitHub (inline with safe summary fallback). |
 | `/api/v1/reviews/{review_id}/findings/{finding_id}/dismiss` | `POST` | Dismiss a human-review finding in the consensus audit trail. |
 | `/api/v1/observability` | `GET` | Median (`<= 2 min`) & p95 (`<= 5 min`) latency SLAs, token usage vs. `100,000` cap, Agent Agreement Matrix, and Cohen's kappa (supports `?repo=owner/repo`). |

@@ -3,119 +3,319 @@
 <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>@yield('title', 'MACQAS') — MACQAS System Dashboard</title>
+    <meta name="csrf-token" content="{{ csrf_token() }}" />
+    <title>@yield('title', 'MACQAS') — MACQAS</title>
     <style>
         :root {
-            --bg: #0f172a;
-            --panel: #1e293b;
-            --panel-alt: #162033;
-            --border: #334155;
-            --text: #e2e8f0;
-            --muted: #94a3b8;
-            --accent: #38bdf8;
-            --ok: #22c55e;
-            --warn: #f59e0b;
-            --danger: #ef4444;
-            --purple: #a855f7;
+            --canvas: #FAFAFA;
+            --surface: #FFFFFF;
+            --surface-subtle: #F4F4F5;
+            --border: #E5E7EB;
+            --border-strong: #D1D5DB;
+            --text: #111827;
+            --text-secondary: #374151;
+            --muted: #6B7280;
+            --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+            --sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+            --ok: #15803D;
+            --ok-bg: #F0FDF4;
+            --ok-border: #BBF7D0;
+            --warn: #B45309;
+            --warn-bg: #FFFBEB;
+            --warn-border: #FDE68A;
+            --danger: #B91C1C;
+            --danger-bg: #FEF2F2;
+            --danger-border: #FECACA;
+            --purple: #6D28D9;
+            --purple-bg: #F5F3FF;
+            --purple-border: #DDD6FE;
+            --blue: #1D4ED8;
+            --blue-bg: #EFF6FF;
+            --blue-border: #BFDBFE;
         }
         * { box-sizing: border-box; }
         body {
             margin: 0;
-            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-            background: var(--bg);
+            font-family: var(--sans);
+            background: var(--canvas);
             color: var(--text);
-            line-height: 1.5;
+            font-size: 14px;
+            line-height: 1.55;
+            -webkit-font-smoothing: antialiased;
         }
-        nav {
-            display: flex;
-            justify-content: space-between;
-            align-items: center;
-            padding: 0.9rem 1.5rem;
-            background: var(--panel);
-            border-bottom: 1px solid var(--border);
-            flex-wrap: wrap;
-            gap: 0.75rem;
-        }
-        nav a { color: var(--text); text-decoration: none; margin-right: 1rem; font-weight: 500; }
-        nav a:hover { color: var(--accent); }
-        .brand { font-weight: 700; color: var(--accent); margin-right: 1.5rem; }
-        .container { max-width: 1240px; margin: 1.5rem auto; padding: 0 1.25rem; }
-        .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 1rem; margin-bottom: 1.25rem; }
-        .card {
-            background: var(--panel);
+        code, pre, .mono { font-family: var(--mono); }
+        code {
+            font-size: 0.84em;
+            background: var(--surface-subtle);
             border: 1px solid var(--border);
-            border-radius: 10px;
+            border-radius: 4px;
+            padding: 0.08rem 0.35rem;
+            color: var(--text-secondary);
+        }
+        header.topbar {
+            position: sticky;
+            top: 0;
+            z-index: 20;
+            height: 52px;
+            background: var(--surface);
+            border-bottom: 1px solid var(--border);
+            padding: 0 1.25rem;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 1rem;
+        }
+        .topbar-left, .topbar-right {
+            display: flex;
+            align-items: center;
+            gap: 0.75rem;
+            min-width: 0;
+        }
+        .brand {
+            font-weight: 700;
+            font-size: 14px;
+            letter-spacing: -0.01em;
+            color: var(--text);
+            text-decoration: none;
+            display: inline-flex;
+            align-items: center;
+            gap: 0.45rem;
+        }
+        .brand-mark {
+            width: 8px;
+            height: 8px;
+            border-radius: 999px;
+            background: var(--text);
+            display: inline-block;
+        }
+        .nav-sep { color: var(--border-strong); user-select: none; }
+        .nav-link {
+            color: var(--muted);
+            text-decoration: none;
+            font-size: 13px;
+            font-weight: 500;
+            padding: 0.25rem 0.45rem;
+            border-radius: 6px;
+        }
+        .nav-link:hover, .nav-link.active { color: var(--text); background: var(--surface-subtle); }
+        .container {
+            max-width: 1120px;
+            margin: 0 auto;
+            padding: 1.5rem 1.25rem 3rem;
+        }
+        h1 { font-size: 20px; font-weight: 600; letter-spacing: -0.02em; margin: 0 0 0.35rem; }
+        h2 { font-size: 15px; font-weight: 600; letter-spacing: -0.01em; margin: 0 0 0.65rem; }
+        h3 { font-size: 14px; font-weight: 600; margin: 0; }
+        p { margin: 0 0 0.65rem; }
+        .muted { color: var(--muted); }
+        .surface {
+            background: var(--surface);
+            border: 1px solid var(--border);
+            border-radius: 8px;
             padding: 1rem 1.25rem;
             margin-bottom: 1rem;
         }
-        .metric-label { font-size: 0.8rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
-        .metric-value { font-size: 1.55rem; font-weight: 700; margin-top: 0.25rem; }
-        .badge { display: inline-block; padding: 0.15rem 0.55rem; border-radius: 999px; font-size: 0.78rem; font-weight: 600; }
-        .badge-ok { background: rgba(34,197,94,0.18); color: var(--ok); }
-        .badge-warn { background: rgba(245,158,11,0.18); color: var(--warn); }
-        .badge-danger { background: rgba(239,68,68,0.18); color: var(--danger); }
-        .badge-info { background: rgba(56,189,248,0.18); color: var(--accent); }
-        .badge-purple { background: rgba(168,85,247,0.18); color: var(--purple); }
-        table { width: 100%; border-collapse: collapse; font-size: 0.92rem; }
-        th, td { text-align: left; padding: 0.65rem 0.75rem; border-bottom: 1px solid var(--border); vertical-align: top; }
-        th { color: var(--muted); font-weight: 600; }
-        a.link { color: var(--accent); text-decoration: none; }
-        a.link:hover { text-decoration: underline; }
-        details { background: rgba(15,23,42,0.55); border: 1px solid var(--border); border-radius: 8px; padding: 0.7rem 1rem; margin-bottom: 0.75rem; }
-        summary { cursor: pointer; font-weight: 600; }
-        .btn { display: inline-block; background: var(--accent); color: #0f172a; font-weight: 700; border: none; border-radius: 8px; padding: 0.5rem 0.95rem; cursor: pointer; text-decoration: none; font-size: 0.88rem; }
-        .btn-sm { padding: 0.35rem 0.7rem; font-size: 0.82rem; }
-        .btn-secondary { background: transparent; color: var(--text); border: 1px solid var(--border); }
-        .btn-ok { background: var(--ok); color: #052e16; }
-        .btn-warn { background: var(--warn); color: #451a03; }
-        .btn-danger { background: var(--danger); color: #ffffff; }
+        .surface-flush {
+            background: var(--surface);
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            margin-bottom: 1rem;
+            overflow: hidden;
+        }
+        .metrics-strip {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            gap: 0.5rem 1.5rem;
+            background: var(--surface);
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            padding: 0.65rem 1rem;
+            margin-bottom: 1rem;
+            font-size: 13px;
+        }
+        .metric-item { display: inline-flex; align-items: baseline; gap: 0.4rem; }
+        .metric-item .k { color: var(--muted); font-size: 12px; }
+        .metric-item .v { font-family: var(--mono); font-weight: 600; color: var(--text); }
+        .metric-divider { width: 1px; height: 14px; background: var(--border); }
+        .pill {
+            display: inline-flex;
+            align-items: center;
+            gap: 0.35rem;
+            padding: 0.12rem 0.5rem;
+            border-radius: 999px;
+            font-size: 12px;
+            font-weight: 500;
+            border: 1px solid var(--border);
+            background: var(--surface-subtle);
+            color: var(--text-secondary);
+            white-space: nowrap;
+        }
+        .pill-ok { background: var(--ok-bg); border-color: var(--ok-border); color: var(--ok); }
+        .pill-warn { background: var(--warn-bg); border-color: var(--warn-border); color: var(--warn); }
+        .pill-danger { background: var(--danger-bg); border-color: var(--danger-border); color: var(--danger); }
+        .pill-purple { background: var(--purple-bg); border-color: var(--purple-border); color: var(--purple); }
+        .pill-blue { background: var(--blue-bg); border-color: var(--blue-border); color: var(--blue); }
+        .dot { width: 7px; height: 7px; border-radius: 999px; display: inline-block; background: var(--muted); }
+        .dot-ok { background: #16A34A; }
+        .dot-warn { background: #D97706; }
+        .dot-danger { background: #DC2626; }
+        .dot-purple { background: #7C3AED; }
+        .btn {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            gap: 0.35rem;
+            font-family: var(--sans);
+            font-size: 13px;
+            font-weight: 500;
+            padding: 0.42rem 0.8rem;
+            border-radius: 6px;
+            border: 1px solid var(--border-strong);
+            background: var(--surface);
+            color: var(--text);
+            text-decoration: none;
+            cursor: pointer;
+            line-height: 1.25;
+        }
+        .btn:hover { background: var(--surface-subtle); }
         .btn:disabled { opacity: 0.45; cursor: not-allowed; }
-        input, select, textarea { width: 100%; background: #0f172a; color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 0.45rem 0.65rem; margin-top: 0.25rem; font-family: inherit; }
-        input[type="checkbox"] { width: auto; margin-top: 0; margin-right: 0.4rem; }
-        textarea { min-height: 84px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.85rem; }
-        label { display: block; font-size: 0.86rem; color: var(--muted); margin-bottom: 0.65rem; }
-        .bar-track { background: #0f172a; border-radius: 999px; height: 14px; overflow: hidden; border: 1px solid var(--border); }
-        .bar-fill { background: var(--accent); height: 100%; }
-        .alert { padding: 0.75rem 1rem; border-radius: 8px; margin-bottom: 1rem; border: 1px solid var(--border); }
-        .alert-ok { background: rgba(34,197,94,0.12); border-color: rgba(34,197,94,0.4); }
-        .alert-warn { background: rgba(245,158,11,0.12); border-color: rgba(245,158,11,0.4); }
-        .alert-danger { background: rgba(239,68,68,0.12); border-color: rgba(239,68,68,0.4); }
-        .flex-row { display: flex; align-items: center; gap: 0.6rem; flex-wrap: wrap; }
-        .action-bar { display: flex; gap: 0.5rem; flex-wrap: wrap; padding-top: 0.75rem; border-top: 1px solid var(--border); margin-top: 0.75rem; }
-        dialog { background: var(--panel); color: var(--text); border: 1px solid var(--border); border-radius: 10px; padding: 1.25rem; max-width: 480px; width: 92%; }
-        dialog::backdrop { background: rgba(2, 6, 23, 0.75); }
+        .btn-primary { background: #111827; border-color: #111827; color: #FFFFFF; }
+        .btn-primary:hover { background: #1F2937; }
+        .btn-ok { background: var(--ok-bg); border-color: var(--ok-border); color: var(--ok); }
+        .btn-ok:hover { background: #DCFCE7; }
+        .btn-danger { background: var(--danger-bg); border-color: var(--danger-border); color: var(--danger); }
+        .btn-danger:hover { background: #FEE2E2; }
+        .btn-xs { font-size: 12px; padding: 0.28rem 0.58rem; }
+        .row { display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap; }
+        .between { justify-content: space-between; }
+        .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 0.9rem; }
+        .grid-3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 0.85rem; }
+        table { width: 100%; border-collapse: collapse; font-size: 13px; }
+        th, td { text-align: left; padding: 0.65rem 0.9rem; border-bottom: 1px solid var(--border); vertical-align: top; }
+        th { font-size: 12px; font-weight: 500; color: var(--muted); background: var(--canvas); }
+        tr:last-child td { border-bottom: none; }
+        a.link { color: var(--text); text-decoration: underline; text-decoration-color: var(--border-strong); text-underline-offset: 2px; }
+        a.link:hover { text-decoration-color: var(--text); }
+        input[type="text"], input[type="number"], select, textarea {
+            width: 100%;
+            font-family: var(--sans);
+            font-size: 13px;
+            color: var(--text);
+            background: var(--surface);
+            border: 1px solid var(--border-strong);
+            border-radius: 6px;
+            padding: 0.42rem 0.6rem;
+            margin-top: 0.25rem;
+        }
+        input:focus, select:focus, textarea:focus { outline: 2px solid #111827; outline-offset: -1px; }
+        textarea { min-height: 84px; font-family: var(--mono); font-size: 12.5px; }
+        label { display: block; font-size: 12.5px; color: var(--text-secondary); font-weight: 500; margin-bottom: 0.65rem; }
+        input[type="checkbox"] { width: auto; margin: 0 0.45rem 0 0; }
+        .alert {
+            padding: 0.65rem 0.9rem;
+            border-radius: 6px;
+            border: 1px solid var(--border);
+            background: var(--surface);
+            margin-bottom: 1rem;
+            font-size: 13px;
+        }
+        .alert-ok { background: var(--ok-bg); border-color: var(--ok-border); color: var(--ok); }
+        .alert-warn { background: var(--warn-bg); border-color: var(--warn-border); color: var(--warn); }
+        .alert-danger { background: var(--danger-bg); border-color: var(--danger-border); color: var(--danger); }
+        details {
+            border: 1px solid var(--border);
+            border-radius: 6px;
+            background: var(--canvas);
+            padding: 0.6rem 0.85rem;
+            margin-top: 0.65rem;
+        }
+        summary { cursor: pointer; font-weight: 500; font-size: 13px; color: var(--text); }
+        .bar-track { background: var(--surface-subtle); border: 1px solid var(--border); border-radius: 999px; height: 8px; overflow: hidden; }
+        .bar-fill { background: #111827; height: 100%; transition: width 0.25s ease; }
+        .stepper { display: grid; grid-template-columns: repeat(5, 1fr); gap: 0.4rem; margin: 0.65rem 0; }
+        .step-pill {
+            font-size: 11.5px;
+            text-align: center;
+            padding: 0.3rem 0.35rem;
+            border-radius: 5px;
+            border: 1px solid var(--border);
+            background: var(--surface);
+            color: var(--muted);
+            font-weight: 500;
+        }
+        .step-pill.done { background: var(--ok-bg); border-color: var(--ok-border); color: var(--ok); }
+        .step-pill.active { background: #111827; border-color: #111827; color: #FFFFFF; }
+        .step-pill.failed { background: var(--danger-bg); border-color: var(--danger-border); color: var(--danger); }
+        dialog {
+            background: var(--surface);
+            color: var(--text);
+            border: 1px solid var(--border-strong);
+            border-radius: 8px;
+            padding: 1.15rem 1.25rem;
+            max-width: 460px;
+            width: 92%;
+        }
+        dialog::backdrop { background: rgba(17, 24, 39, 0.35); }
+        .branch-select {
+            width: auto !important;
+            margin-top: 0 !important;
+            padding: 0.22rem 0.5rem !important;
+            font-family: var(--mono) !important;
+            font-size: 12px !important;
+            background: var(--canvas) !important;
+        }
+        .pr-row {
+            padding: 1rem 1.15rem;
+            border-bottom: 1px solid var(--border);
+        }
+        .pr-row:last-child { border-bottom: none; }
+        .debate-section {
+            margin-top: 0.9rem;
+            padding-top: 0.8rem;
+            border-top: 1px solid var(--border);
+        }
+        .debate-item {
+            background: var(--surface);
+            border: 1px solid var(--border);
+            border-radius: 6px;
+            padding: 0.65rem 0.85rem;
+            margin-bottom: 0.5rem;
+        }
     </style>
 </head>
 <body>
-<nav>
-    <div class="flex-row">
-        <span class="brand">MACQAS</span>
-        @if(!empty($user))
-            <a href="{{ route('repositories.index') }}">Repositories</a>
-            <a href="{{ route('dashboard.hub') }}">Global Hub</a>
-            @if(($user['role'] ?? '') === 'project_lead')
-                <a href="{{ route('observability.index') }}">System Observability</a>
-                <a href="{{ route('config.consensus') }}">AI &amp; Consensus Config</a>
-            @endif
-        @endif
+<header class="topbar">
+    <div class="topbar-left">
+        <a class="brand" href="{{ !empty($user) ? route('repositories.index') : route('login') }}">
+            <span class="brand-mark"></span>MACQAS
+        </a>
+        @yield('nav_context')
     </div>
-    <div class="flex-row">
+    <div class="topbar-right">
         @if(!empty($user))
-            @if(!empty($user['avatar_url']))
-                <img src="{{ $user['avatar_url'] }}" alt="avatar" style="width:24px;height:24px;border-radius:50%;border:1px solid var(--border)" />
+            <a class="nav-link {{ request()->routeIs('repositories.*') ? 'active' : '' }}" href="{{ route('repositories.index') }}">Repositories</a>
+            <a class="nav-link {{ request()->routeIs('benchmarks.*') ? 'active' : '' }}" href="{{ route('benchmarks.index') }}">Benchmarks</a>
+            <a class="nav-link {{ request()->routeIs('dashboard.hub') ? 'active' : '' }}" href="{{ route('dashboard.hub') }}">Hub</a>
+            @if(($user['role'] ?? '') === 'project_lead')
+                <a class="nav-link {{ request()->routeIs('observability.*') ? 'active' : '' }}" href="{{ route('observability.index') }}">Observability</a>
+                <a class="nav-link {{ request()->routeIs('config.*') ? 'active' : '' }}" href="{{ route('config.consensus') }}">Config</a>
             @endif
-            <span class="badge {{ ($user['role'] ?? '') === 'project_lead' ? 'badge-ok' : 'badge-info' }}">
-                {{ ($user['role'] ?? '') === 'project_lead' ? 'Project Lead' : 'Developer' }}: {{ $user['username'] ?? 'user' }}
-            </span>
+            <span class="nav-sep">|</span>
+            @if(!empty($user['avatar_url']))
+                <img src="{{ $user['avatar_url'] }}" alt="avatar" style="width:22px;height:22px;border-radius:999px;border:1px solid var(--border)" />
+            @endif
+            <span class="mono" style="font-size:12px;color:var(--text-secondary)">{{ $user['username'] ?? 'user' }}</span>
             <form method="POST" action="{{ route('logout') }}" style="display:inline">
                 @csrf
-                <button type="submit" class="btn btn-secondary btn-sm">Sign Out</button>
+                <button type="submit" class="btn btn-xs">Sign out</button>
             </form>
         @else
-            <a class="btn btn-sm" href="{{ route('login') }}">Sign In with GitHub</a>
+            <a class="btn btn-primary btn-xs" href="{{ route('login') }}">Sign in</a>
         @endif
     </div>
-</nav>
+</header>
+
 <main class="container">
     @if(session('status'))
         <div class="alert alert-ok">{{ session('status') }}</div>
@@ -125,12 +325,9 @@
     @endif
     @if($errors->any())
         <div class="alert alert-danger">
-            <strong>Action Error:</strong>
-            <ul style="margin:0.35rem 0 0;padding-left:1.25rem">
-                @foreach($errors->all() as $error)
-                    <li>{{ $error }}</li>
-                @endforeach
-            </ul>
+            @foreach($errors->all() as $error)
+                <div>{{ $error }}</div>
+            @endforeach
         </div>
     @endif
     @yield('content')

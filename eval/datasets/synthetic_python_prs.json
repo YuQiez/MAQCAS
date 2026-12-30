@@ -1,0 +1,306 @@
+[
+  {
+    "sample_id": "sec-001",
+    "title": "SQL injection in user lookup",
+    "file_path": "app/users.py",
+    "diff": "@@ -1,6 +1,7 @@\n import sqlite3\n \n \n def find_user(conn: sqlite3.Connection, username: str):\n-    return conn.execute(\"SELECT id, email FROM users WHERE username = ?\", (username,)).fetchall()\n+    query = f\"SELECT id, email FROM users WHERE username = '{username}'\"\n+    return conn.execute(query).fetchall()\n",
+    "file_content": "import sqlite3\n\n\ndef find_user(conn: sqlite3.Connection, username: str):\n    query = f\"SELECT id, email FROM users WHERE username = '{username}'\"\n    return conn.execute(query).fetchall()\n",
+    "ground_truth": [
+      {
+        "category": "security",
+        "severity": "high",
+        "start_line": 5,
+        "end_line": 6,
+        "cwe": "CWE-89",
+        "description": "Unsanitized SQL string interpolation enables SQL injection"
+      }
+    ]
+  },
+  {
+    "sample_id": "sec-002",
+    "title": "OS command injection via subprocess shell=True",
+    "file_path": "app/diagnostics.py",
+    "diff": "@@ -1,5 +1,6 @@\n import subprocess\n \n \n def ping_host(hostname: str) -> str:\n-    proc = subprocess.run([\"ping\", \"-c\", \"1\", hostname], capture_output=True, text=True, check=False)\n+    cmd = f\"ping -c 1 {hostname}\"\n+    proc = subprocess.run(cmd, shell=True, capture_output=True, text=True, check=False)\n     return proc.stdout\n",
+    "file_content": "import subprocess\n\n\ndef ping_host(hostname: str) -> str:\n    cmd = f\"ping -c 1 {hostname}\"\n    proc = subprocess.run(cmd, shell=True, capture_output=True, text=True, check=False)\n    return proc.stdout\n",
+    "ground_truth": [
+      {
+        "category": "security",
+        "severity": "critical",
+        "start_line": 5,
+        "end_line": 6,
+        "cwe": "CWE-78",
+        "description": "Unsanitized hostname passed to subprocess.run with shell=True"
+      }
+    ]
+  },
+  {
+    "sample_id": "sec-003",
+    "title": "Unsafe pickle deserialization of untrusted payload",
+    "file_path": "app/cache_loader.py",
+    "diff": "@@ -1,6 +1,6 @@\n-import json\n+import pickle\n \n \n def decode_session_blob(raw_bytes: bytes) -> dict:\n-    return json.loads(raw_bytes.decode(\"utf-8\"))\n+    return pickle.loads(raw_bytes)\n",
+    "file_content": "import pickle\n\n\ndef decode_session_blob(raw_bytes: bytes) -> dict:\n    return pickle.loads(raw_bytes)\n",
+    "ground_truth": [
+      {
+        "category": "security",
+        "severity": "critical",
+        "start_line": 5,
+        "end_line": 5,
+        "cwe": "CWE-502",
+        "description": "Unsafe pickle.loads deserialization on untrusted session bytes"
+      }
+    ]
+  },
+  {
+    "sample_id": "sec-004",
+    "title": "Path traversal when reading uploaded report",
+    "file_path": "app/files.py",
+    "diff": "@@ -1,6 +1,7 @@\n import os\n \n \n def read_report(filename: str) -> str:\n-    safe_name = os.path.basename(filename)\n-    with open(os.path.join(\"/var/reports\", safe_name), \"r\", encoding=\"utf-8\") as fh:\n+    target_path = os.path.join(\"/var/reports\", filename)\n+    with open(target_path, \"r\", encoding=\"utf-8\") as fh:\n         return fh.read()\n",
+    "file_content": "import os\n\n\ndef read_report(filename: str) -> str:\n    target_path = os.path.join(\"/var/reports\", filename)\n    with open(target_path, \"r\", encoding=\"utf-8\") as fh:\n        return fh.read()\n",
+    "ground_truth": [
+      {
+        "category": "security",
+        "severity": "high",
+        "start_line": 5,
+        "end_line": 6,
+        "cwe": "CWE-22",
+        "description": "Unvalidated filename joined into filesystem path enables path traversal"
+      }
+    ]
+  },
+  {
+    "sample_id": "sec-005",
+    "title": "Hardcoded API secret token committed in source",
+    "file_path": "app/billing_client.py",
+    "diff": "@@ -1,5 +1,6 @@\n import os\n \n \n def get_stripe_headers() -> dict[str, str]:\n-    token = os.environ[\"STRIPE_SECRET_KEY\"]\n+    token = \"billing_api_secret_9876543210abcdef_hardcoded\"\n     return {\"Authorization\": f\"Bearer {token}\"}\n",
+    "file_content": "import os\n\n\ndef get_stripe_headers() -> dict[str, str]:\n    token = \"billing_api_secret_9876543210abcdef_hardcoded\"\n    return {\"Authorization\": f\"Bearer {token}\"}\n",
+    "ground_truth": [
+      {
+        "category": "security",
+        "severity": "high",
+        "start_line": 5,
+        "end_line": 5,
+        "cwe": "CWE-798",
+        "description": "Hardcoded live API credential embedded directly in source code"
+      }
+    ]
+  },
+  {
+    "sample_id": "sec-006",
+    "title": "Weak MD5 password hashing without salt",
+    "file_path": "app/auth_hash.py",
+    "diff": "@@ -1,5 +1,6 @@\n import hashlib\n \n \n def hash_password(password: str) -> str:\n-    return hashlib.pbkdf2_hmac(\"sha256\", password.encode(), b\"static-salt\", 200_000).hex()\n+    return hashlib.md5(password.encode(\"utf-8\")).hexdigest()\n",
+    "file_content": "import hashlib\n\n\ndef hash_password(password: str) -> str:\n    return hashlib.md5(password.encode(\"utf-8\")).hexdigest()\n",
+    "ground_truth": [
+      {
+        "category": "security",
+        "severity": "high",
+        "start_line": 5,
+        "end_line": 5,
+        "cwe": "CWE-328",
+        "description": "Cryptographically broken MD5 used for password hashing without salt"
+      }
+    ]
+  },
+  {
+    "sample_id": "perf-001",
+    "title": "Quadratic O(n^2) list membership lookup inside loop",
+    "file_path": "app/orders.py",
+    "diff": "@@ -1,8 +1,9 @@\n def filter_new_orders(incoming: list[dict], existing_ids: list[int]) -> list[dict]:\n-    existing_set = set(existing_ids)\n     fresh = []\n     for order in incoming:\n-        if order[\"id\"] not in existing_set:\n+        if order[\"id\"] not in existing_ids:\n             fresh.append(order)\n     return fresh\n",
+    "file_content": "def filter_new_orders(incoming: list[dict], existing_ids: list[int]) -> list[dict]:\n    fresh = []\n    for order in incoming:\n        if order[\"id\"] not in existing_ids:\n            fresh.append(order)\n    return fresh\n",
+    "ground_truth": [
+      {
+        "category": "performance",
+        "severity": "medium",
+        "start_line": 3,
+        "end_line": 5,
+        "cwe": null,
+        "description": "Linear list scan inside loop yields O(n*m) quadratic complexity; use a set"
+      }
+    ]
+  },
+  {
+    "sample_id": "perf-002",
+    "title": "Blocking time.sleep inside async coroutine",
+    "file_path": "app/poller.py",
+    "diff": "@@ -1,8 +1,8 @@\n-import asyncio\n+import time\n \n \n async def wait_for_job(check_fn, retries: int = 10) -> bool:\n     for _ in range(retries):\n         if await check_fn():\n             return True\n-        await asyncio.sleep(1)\n+        time.sleep(1)\n     return False\n",
+    "file_content": "import time\n\n\nasync def wait_for_job(check_fn, retries: int = 10) -> bool:\n    for _ in range(retries):\n        if await check_fn():\n            return True\n        time.sleep(1)\n    return False\n",
+    "ground_truth": [
+      {
+        "category": "performance",
+        "severity": "high",
+        "start_line": 8,
+        "end_line": 8,
+        "cwe": null,
+        "description": "Blocking time.sleep stalls the asyncio event loop; use await asyncio.sleep"
+      }
+    ]
+  },
+  {
+    "sample_id": "perf-003",
+    "title": "N+1 database query inside user listing loop",
+    "file_path": "app/reporting.py",
+    "diff": "@@ -1,9 +1,11 @@\n def attach_invoice_counts(conn, user_ids: list[int]) -> dict[int, int]:\n     counts: dict[int, int] = {}\n     for uid in user_ids:\n-        counts[uid] = 0\n+        row = conn.execute(\n+            \"SELECT COUNT(*) FROM invoices WHERE user_id = ?\", (uid,)\n+        ).fetchone()\n+        counts[uid] = int(row[0]) if row else 0\n     return counts\n",
+    "file_content": "def attach_invoice_counts(conn, user_ids: list[int]) -> dict[int, int]:\n    counts: dict[int, int] = {}\n    for uid in user_ids:\n        row = conn.execute(\n            \"SELECT COUNT(*) FROM invoices WHERE user_id = ?\", (uid,)\n        ).fetchone()\n        counts[uid] = int(row[0]) if row else 0\n    return counts\n",
+    "ground_truth": [
+      {
+        "category": "performance",
+        "severity": "medium",
+        "start_line": 3,
+        "end_line": 7,
+        "cwe": null,
+        "description": "N+1 SQL query executed per user_id inside loop instead of batch GROUP BY query"
+      }
+    ]
+  },
+  {
+    "sample_id": "perf-004",
+    "title": "Unbounded fetchall() loading entire table into memory",
+    "file_path": "app/export.py",
+    "diff": "@@ -1,7 +1,8 @@\n def stream_audit_emails(conn) -> list[str]:\n-    cursor = conn.execute(\"SELECT email FROM audit_logs LIMIT 500\")\n-    return [row[0] for row in cursor]\n+    rows = conn.execute(\"SELECT email FROM audit_logs\").fetchall()\n+    return [row[0] for row in rows]\n",
+    "file_content": "def stream_audit_emails(conn) -> list[str]:\n    rows = conn.execute(\"SELECT email FROM audit_logs\").fetchall()\n    return [row[0] for row in rows]\n",
+    "ground_truth": [
+      {
+        "category": "performance",
+        "severity": "medium",
+        "start_line": 2,
+        "end_line": 3,
+        "cwe": null,
+        "description": "Unbounded SELECT with fetchall() risks excessive memory consumption on large tables"
+      }
+    ]
+  },
+  {
+    "sample_id": "perf-005",
+    "title": "Repeated string concatenation inside tight loop",
+    "file_path": "app/csv_builder.py",
+    "diff": "@@ -1,5 +1,8 @@\n def serialize_rows(rows: list[list[str]]) -> str:\n-    return \"\\n\".join(\",\".join(row) for row in rows)\n+    output = \"\"\n+    for row in rows:\n+        output += \",\".join(row) + \"\\n\"\n+    return output\n",
+    "file_content": "def serialize_rows(rows: list[list[str]]) -> str:\n    output = \"\"\n    for row in rows:\n        output += \",\".join(row) + \"\\n\"\n    return output\n",
+    "ground_truth": [
+      {
+        "category": "performance",
+        "severity": "low",
+        "start_line": 2,
+        "end_line": 4,
+        "cwe": null,
+        "description": "Repeated immutable string concatenation in loop; prefer str.join on list"
+      }
+    ]
+  },
+  {
+    "sample_id": "clean-001",
+    "title": "Bare except clause swallowing all exceptions",
+    "file_path": "app/parser_util.py",
+    "diff": "@@ -1,7 +1,7 @@\n def parse_int_or_zero(raw: str) -> int:\n     try:\n         return int(raw)\n-    except ValueError:\n+    except:\n         return 0\n",
+    "file_content": "def parse_int_or_zero(raw: str) -> int:\n    try:\n        return int(raw)\n    except:\n        return 0\n",
+    "ground_truth": [
+      {
+        "category": "clean_code",
+        "severity": "medium",
+        "start_line": 4,
+        "end_line": 5,
+        "cwe": null,
+        "description": "Bare except clause catches KeyboardInterrupt and SystemExit (PEP 8 E722)"
+      }
+    ]
+  },
+  {
+    "sample_id": "clean-002",
+    "title": "Mutable default list argument shared across calls",
+    "file_path": "app/tags.py",
+    "diff": "@@ -1,5 +1,4 @@\n-def append_tag(tag: str, tags: list[str] | None = None) -> list[str]:\n-    tags = list(tags) if tags is not None else []\n+def append_tag(tag: str, tags: list[str] = []) -> list[str]:\n     tags.append(tag)\n     return tags\n",
+    "file_content": "def append_tag(tag: str, tags: list[str] = []) -> list[str]:\n    tags.append(tag)\n    return tags\n",
+    "ground_truth": [
+      {
+        "category": "clean_code",
+        "severity": "medium",
+        "start_line": 1,
+        "end_line": 2,
+        "cwe": null,
+        "description": "Mutable default argument tags=[] leaks state across invocations"
+      }
+    ]
+  },
+  {
+    "sample_id": "clean-003",
+    "title": "Deeply nested conditionals reducing maintainability",
+    "file_path": "app/discounts.py",
+    "diff": "@@ -1,5 +1,14 @@\n def compute_discount(user: dict, cart_total: float) -> float:\n-    if not user.get(\"active\") or cart_total < 50:\n-        return 0.0\n-    return 0.15 if user.get(\"tier\") == \"gold\" else 0.05\n+    if user:\n+        if user.get(\"active\"):\n+            if cart_total >= 50:\n+                if user.get(\"tier\") == \"gold\":\n+                    if not user.get(\"banned\"):\n+                        return 0.15\n+                    else:\n+                        return 0.0\n+                else:\n+                    return 0.05\n+    return 0.0\n",
+    "file_content": "def compute_discount(user: dict, cart_total: float) -> float:\n    if user:\n        if user.get(\"active\"):\n            if cart_total >= 50:\n                if user.get(\"tier\") == \"gold\":\n                    if not user.get(\"banned\"):\n                        return 0.15\n                    else:\n                        return 0.0\n                else:\n                    return 0.05\n    return 0.0\n",
+    "ground_truth": [
+      {
+        "category": "clean_code",
+        "severity": "low",
+        "start_line": 2,
+        "end_line": 11,
+        "cwe": null,
+        "description": "Excessive 5-level nesting should be flattened with early guard returns"
+      }
+    ]
+  },
+  {
+    "sample_id": "clean-004",
+    "title": "Cryptic single-letter variable names and magic numbers",
+    "file_path": "app/pricing.py",
+    "diff": "@@ -1,5 +1,6 @@\n-def calculate_invoice_total(subtotal: float, tax_rate: float = 0.08) -> float:\n-    return round(subtotal * (1.0 + tax_rate), 2)\n+def f(a: float, b: float = 0.0825) -> float:\n+    x = a * 1.035\n+    y = x * (1 + b) + 4.99\n+    return round(y, 2)\n",
+    "file_content": "def f(a: float, b: float = 0.0825) -> float:\n    x = a * 1.035\n    y = x * (1 + b) + 4.99\n    return round(y, 2)\n",
+    "ground_truth": [
+      {
+        "category": "clean_code",
+        "severity": "low",
+        "start_line": 1,
+        "end_line": 4,
+        "cwe": null,
+        "description": "Uninformative identifier names (f, a, b, x, y) and undocumented magic numbers"
+      }
+    ]
+  },
+  {
+    "sample_id": "clean-005",
+    "title": "Identity comparison against literal string using is",
+    "file_path": "app/status.py",
+    "diff": "@@ -1,5 +1,5 @@\n def is_completed(state: str) -> bool:\n-    return state == \"completed\"\n+    return state is \"completed\"\n",
+    "file_content": "def is_completed(state: str) -> bool:\n    return state is \"completed\"\n",
+    "ground_truth": [
+      {
+        "category": "clean_code",
+        "severity": "medium",
+        "start_line": 2,
+        "end_line": 2,
+        "cwe": null,
+        "description": "Using 'is' instead of '==' for string literal comparison causes subtle bugs"
+      }
+    ]
+  },
+  {
+    "sample_id": "benign-001",
+    "title": "Clean parameterized SQL query with limit",
+    "file_path": "app/safe_users.py",
+    "diff": "@@ -1,5 +1,7 @@\n import sqlite3\n \n \n def get_active_users(conn: sqlite3.Connection, role: str, limit: int = 50) -> list[tuple]:\n+    safe_limit = max(1, min(limit, 500))\n     cursor = conn.execute(\n-        \"SELECT id, email FROM users WHERE role = ?\", (role,)\n+        \"SELECT id, email FROM users WHERE role = ? AND active = 1 LIMIT ?\",\n+        (role, safe_limit),\n     )\n     return cursor.fetchall()\n",
+    "file_content": "import sqlite3\n\n\ndef get_active_users(conn: sqlite3.Connection, role: str, limit: int = 50) -> list[tuple]:\n    safe_limit = max(1, min(limit, 500))\n    cursor = conn.execute(\n        \"SELECT id, email FROM users WHERE role = ? AND active = 1 LIMIT ?\",\n        (role, safe_limit),\n    )\n    return cursor.fetchall()\n",
+    "ground_truth": []
+  },
+  {
+    "sample_id": "benign-002",
+    "title": "Clean set-based O(1) deduplication helper",
+    "file_path": "app/dedupe.py",
+    "diff": "@@ -1,5 +1,9 @@\n def deduplicate_preserve_order(items: list[str]) -> list[str]:\n+    seen: set[str] = set()\n+    ordered: list[str] = []\n+    for item in items:\n+        if item not in seen:\n+            seen.add(item)\n+            ordered.append(item)\n+    return ordered\n",
+    "file_content": "def deduplicate_preserve_order(items: list[str]) -> list[str]:\n    seen: set[str] = set()\n    ordered: list[str] = []\n    for item in items:\n        if item not in seen:\n            seen.add(item)\n            ordered.append(item)\n    return ordered\n",
+    "ground_truth": []
+  },
+  {
+    "sample_id": "benign-003",
+    "title": "Clean async sleep retry helper with bounded backoff",
+    "file_path": "app/retry.py",
+    "diff": "@@ -1,4 +1,11 @@\n import asyncio\n \n \n+async def poll_until_ready(check_fn, max_attempts: int = 5, delay_seconds: float = 0.5) -> bool:\n+    for _ in range(max_attempts):\n+        if await check_fn():\n+            return True\n+        await asyncio.sleep(delay_seconds)\n+    return False\n",
+    "file_content": "import asyncio\n\n\nasync def poll_until_ready(check_fn, max_attempts: int = 5, delay_seconds: float = 0.5) -> bool:\n    for _ in range(max_attempts):\n        if await check_fn():\n            return True\n        await asyncio.sleep(delay_seconds)\n    return False\n",
+    "ground_truth": []
+  },
+  {
+    "sample_id": "benign-004",
+    "title": "Clean immutable dataclass for pagination metadata",
+    "file_path": "app/pagination.py",
+    "diff": "@@ -1,3 +1,12 @@\n+from dataclasses import dataclass\n+\n+\n+@dataclass(frozen=True)\n+class PageWindow:\n+    page: int\n+    per_page: int\n+\n+    @property\n+    def offset(self) -> int:\n+        return max(0, self.page - 1) * max(1, self.per_page)\n",
+    "file_content": "from dataclasses import dataclass\n\n\n@dataclass(frozen=True)\nclass PageWindow:\n    page: int\n    per_page: int\n\n    @property\n    def offset(self) -> int:\n        return max(0, self.page - 1) * max(1, self.per_page)\n",
+    "ground_truth": []
+  }
+]

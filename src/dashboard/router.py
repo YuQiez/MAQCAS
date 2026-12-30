@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
 from typing import Any, Literal
+from uuid import uuid4
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
@@ -20,13 +23,15 @@ from src.consensus.config import ConsensusConfig
 from src.dashboard.auth import verify_internal_bearer_token
 from src.ingestion.models import ReviewJob
 from src.orchestrator.debate import DebateEngine
-from src.orchestrator.runner import ConsensusReviewResult
+from src.orchestrator.progress import ReviewProgressSnapshot, ReviewProgressStore, ReviewStage
 from src.parser.github_client import GitHubClientProtocol, GitHubRestClient
 from src.parser.repo_context import (
     RepositoryContextProfile,
     RepositoryContextStore,
     initialize_repository_profile,
 )
+
+logger = logging.getLogger(__name__)
 
 dashboard_router = APIRouter(
     prefix="/api/v1",
@@ -52,12 +57,15 @@ class ConsensusConfigUpdate(BaseModel):
 
 
 class RepositoryInitializeRequest(BaseModel):
-    """Payload for initializing a GitHub repository into MACQAS (token never persisted)."""
+    """Payload for initializing a GitHub repository/branch into MACQAS (token never persisted)."""
 
     model_config = ConfigDict(extra="forbid")
 
     repo_full_name: str = Field(..., pattern=r"^[^/]+/[^/]+$")
+    branch: str | None = Field(default=None, min_length=1)
     default_branch: str = Field(default="main", min_length=1)
+    access_mode: Literal["writable", "read_only_public"] = "writable"
+    is_external: bool = False
     github_access_token: SecretStr | None = Field(
         default=None,
         description="Optional ephemeral user OAuth token; used only for this request and never stored.",
@@ -65,11 +73,13 @@ class RepositoryInitializeRequest(BaseModel):
 
 
 class OnDemandReviewRequest(BaseModel):
-    """Optional ephemeral OAuth token when triggering a PR review on demand."""
+    """Optional ephemeral OAuth token, branch hint, and publish mode when triggering a PR review."""
 
     model_config = ConfigDict(extra="forbid")
 
     github_access_token: SecretStr | None = None
+    branch: str | None = None
+    publish_to_github: bool | None = None
 
 
 class FindingPostRequest(BaseModel):
@@ -102,6 +112,14 @@ def _get_repo_store(request: Request) -> RepositoryContextStore:
     if store is None:
         store = RepositoryContextStore()
         request.app.state.repo_store = store
+    return store
+
+
+def _get_progress_store(request: Request) -> ReviewProgressStore:
+    store: ReviewProgressStore | None = getattr(request.app.state, "progress_store", None)
+    if store is None:
+        store = ReviewProgressStore()
+        request.app.state.progress_store = store
     return store
 
 
@@ -189,8 +207,9 @@ async def api_v1_initialize_repo(
     request: Request,
     settings: MACQASSettings = Depends(get_settings),
 ) -> RepositoryContextProfile:
-    """Initialize a GitHub repo into MACQAS via REST API only (CR_09: zero raw source persisted)."""
+    """Initialize a GitHub (repo, branch) into MACQAS via REST API only (CR_09: zero raw source persisted)."""
     repo_store = _get_repo_store(request)
+    target_branch = (body.branch or body.default_branch or "main").strip()
     github_client, should_close = _resolve_github_client(
         request=request,
         settings=settings,
@@ -199,14 +218,16 @@ async def api_v1_initialize_repo(
     try:
         profile = await initialize_repository_profile(
             repo_full_name=body.repo_full_name,
-            default_branch=body.default_branch,
+            default_branch=target_branch,
             github_client=github_client,
             webhook_ready=bool(settings.github_webhook_secret.get_secret_value()),
+            access_mode=body.access_mode,
+            is_external=body.is_external,
         )
     except httpx.HTTPStatusError as exc:
         raise HTTPException(
             status_code=exc.response.status_code,
-            detail=f"GitHub API error initializing repository '{body.repo_full_name}': {exc.response.text[:200]}",
+            detail=f"GitHub API error initializing repository '{body.repo_full_name}@{target_branch}': {exc.response.text[:200]}",
         ) from exc
     finally:
         if should_close:
@@ -216,9 +237,12 @@ async def api_v1_initialize_repo(
 
 
 @dashboard_router.get("/repos", response_model=list[RepositoryContextProfile])
-async def api_v1_list_repos(request: Request) -> list[RepositoryContextProfile]:
+async def api_v1_list_repos(
+    request: Request,
+    repo: str | None = Query(default=None, description="Optional owner/repo filter."),
+) -> list[RepositoryContextProfile]:
     """List all sanitized Repository Context Profiles initialized in MACQAS."""
-    return _get_repo_store(request).list_all()
+    return _get_repo_store(request).list_all(repo_full_name=repo)
 
 
 @dashboard_router.get("/repos/{owner}/{repo}", response_model=RepositoryContextProfile)
@@ -226,15 +250,40 @@ async def api_v1_get_repo(
     owner: str,
     repo: str,
     request: Request,
+    branch: str | None = Query(default=None, description="Optional branch name."),
 ) -> RepositoryContextProfile:
-    """Retrieve a single sanitized Repository Context Profile."""
-    profile = _get_repo_store(request).get(f"{owner}/{repo}")
+    """Retrieve a single sanitized Repository Context Profile (optionally scoped by branch)."""
+    profile = _get_repo_store(request).get(f"{owner}/{repo}", branch=branch)
     if profile is None:
+        suffix = f"@{branch}" if branch else ""
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Repository '{owner}/{repo}' is not initialized in MACQAS.",
+            detail=f"Repository '{owner}/{repo}{suffix}' is not initialized in MACQAS.",
         )
     return profile
+
+
+@dashboard_router.delete("/repos/{owner}/{repo}")
+async def api_v1_delete_repo(
+    owner: str,
+    repo: str,
+    request: Request,
+    branch: str | None = Query(default=None, description="Optional branch name to untrack."),
+) -> dict[str, Any]:
+    """Remove/untrack an initialized repository (e.g., external public repo) from local SQLite state."""
+    repo_full_name = f"{owner}/{repo}"
+    deleted = _get_repo_store(request).delete(repo_full_name, branch=branch)
+    if deleted == 0:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Repository '{repo_full_name}' is not tracked in MACQAS.",
+        )
+    return {
+        "status": "removed",
+        "repo_full_name": repo_full_name,
+        "branch": branch,
+        "deleted_count": deleted,
+    }
 
 
 @dashboard_router.get("/dashboard/hub")
@@ -292,6 +341,8 @@ async def api_v1_dashboard_hub(
                 "total_tokens_used": a.total_tokens_used,
                 "latency_seconds": a.latency_seconds,
                 "final_routing_outcome": a.final_routing_outcome,
+                "pr_overview": a.pr_overview.model_dump(mode="json"),
+                "agent_final_comments": [c.model_dump(mode="json") for c in a.agent_final_comments],
                 "created_at": a.created_at.isoformat(),
             }
             for a in audits
@@ -301,7 +352,7 @@ async def api_v1_dashboard_hub(
 
 @dashboard_router.post(
     "/repos/{owner}/{repo}/prs/{pr_number}/review",
-    response_model=ConsensusAuditRecord,
+    status_code=status.HTTP_202_ACCEPTED,
 )
 async def api_v1_trigger_pr_review(
     owner: str,
@@ -310,8 +361,8 @@ async def api_v1_trigger_pr_review(
     request: Request,
     body: OnDemandReviewRequest | None = None,
     settings: MACQASSettings = Depends(get_settings),
-) -> ConsensusAuditRecord:
-    """Trigger or re-run a full MACQAS multi-agent consensus review on demand for an existing PR."""
+) -> dict[str, Any]:
+    """Launch a full MACQAS multi-agent consensus review asynchronously and return review_id."""
     orchestrator = getattr(request.app.state, "orchestrator", None)
     if orchestrator is None:
         raise HTTPException(
@@ -320,66 +371,170 @@ async def api_v1_trigger_pr_review(
         )
 
     repo_full_name = f"{owner}/{repo}"
+    review_id = uuid4().hex[:12]
+    progress_store = _get_progress_store(request)
+    if getattr(orchestrator, "_progress_store", None) is None:
+        orchestrator._progress_store = progress_store
+
+    progress_store.create(
+        review_id=review_id,
+        repo_full_name=repo_full_name,
+        pr_number=pr_number,
+        message=f"Queued multi-agent review for {repo_full_name}#{pr_number}.",
+    )
+
     ephemeral_token = body.github_access_token if body is not None else None
+    branch_hint = body.branch if body is not None else None
+    stored_profile = _get_repo_store(request).get(repo_full_name, branch=branch_hint)
+    if stored_profile is None and branch_hint:
+        stored_profile = _get_repo_store(request).get(repo_full_name)
+
+    if body is not None and body.publish_to_github is not None:
+        effective_publish = bool(body.publish_to_github)
+    elif stored_profile is not None and stored_profile.access_mode == "read_only_public":
+        effective_publish = False
+    else:
+        effective_publish = True
+
     github_client, should_close = _resolve_github_client(
         request=request,
         settings=settings,
         ephemeral_token=ephemeral_token,
     )
-    try:
-        pr_meta = await github_client.get_pr_details(repo_full_name, pr_number)
-        head_sha = str((pr_meta.get("head") or {}).get("sha") or "0000000")
-        base_sha = str((pr_meta.get("base") or {}).get("sha") or "0000000")
-        pr_title = str(pr_meta.get("title") or f"PR #{pr_number}")
-        pr_url = str(pr_meta.get("html_url") or f"https://github.com/{repo_full_name}/pull/{pr_number}")
 
-        job = ReviewJob(
-            delivery_id=f"manual-{owner}-{repo}-{pr_number}",
-            repo_full_name=repo_full_name,
-            pr_number=pr_number,
-            action="synchronize",
-            head_sha=head_sha,
-            base_sha=base_sha,
-            pr_title=pr_title,
-            pr_url=pr_url,
+    async def _run_background_review() -> None:
+        try:
+            pr_meta = await github_client.get_pr_details(repo_full_name, pr_number)
+            head_sha = str((pr_meta.get("head") or {}).get("sha") or "0000000")
+            base_sha = str((pr_meta.get("base") or {}).get("sha") or "0000000")
+            base_ref = str((pr_meta.get("base") or {}).get("ref") or branch_hint or "")
+            pr_title = str(pr_meta.get("title") or f"PR #{pr_number}")
+            pr_url = str(
+                pr_meta.get("html_url")
+                or f"https://github.com/{repo_full_name}/pull/{pr_number}"
+            )
+
+            job = ReviewJob(
+                delivery_id=f"manual-{owner}-{repo}-{pr_number}-{review_id}",
+                repo_full_name=repo_full_name,
+                pr_number=pr_number,
+                action="synchronize",
+                head_sha=head_sha,
+                base_sha=base_sha,
+                pr_title=pr_title,
+                pr_url=pr_url,
+            )
+            await orchestrator.process_job(
+                job,
+                github_client_override=github_client if should_close else None,
+                review_id=review_id,
+                base_branch=base_ref or None,
+                publish_to_github=effective_publish,
+            )
+        except httpx.HTTPStatusError as exc:
+            req_url = str(exc.request.url) if exc.request is not None else ""
+            source = (
+                "GitHub API"
+                if "github.com" in req_url
+                else f"LLM / Upstream API (model={settings.llm_model!r})"
+            )
+            detail = f"{source} error ({exc.response.status_code} at {req_url}): {exc.response.text[:200]}"
+            logger.warning("Background review %s failed: %s", review_id, detail)
+            progress_store.set_stage(
+                review_id,
+                ReviewStage.FAILED,
+                detail,
+                active_agents=[],
+                error=detail,
+            )
+        except httpx.TimeoutException as exc:
+            req_url = str(exc.request.url) if exc.request is not None else ""
+            detail = (
+                f"Upstream request timed out after {settings.llm_timeout_seconds}s at {req_url} "
+                f"(model={settings.llm_model!r})."
+            )
+            logger.warning("Background review %s timed out: %s", review_id, detail)
+            progress_store.set_stage(
+                review_id,
+                ReviewStage.FAILED,
+                detail,
+                active_agents=[],
+                error=detail,
+            )
+        except Exception as exc:
+            detail = f"{type(exc).__name__}: {exc}"
+            logger.exception("Background review %s crashed", review_id)
+            snap = progress_store.get(review_id)
+            if snap is None or snap.stage != ReviewStage.FAILED:
+                progress_store.set_stage(
+                    review_id,
+                    ReviewStage.FAILED,
+                    detail,
+                    active_agents=[],
+                    error=detail,
+                )
+        finally:
+            if should_close:
+                await github_client.close()
+
+    bg_tasks: set[asyncio.Task[Any]] = getattr(request.app.state, "background_review_tasks", None)
+    if bg_tasks is None:
+        bg_tasks = set()
+        request.app.state.background_review_tasks = bg_tasks
+
+    task = asyncio.create_task(_run_background_review())
+    bg_tasks.add(task)
+    task.add_done_callback(bg_tasks.discard)
+
+    return {
+        "review_id": review_id,
+        "status": "queued",
+        "repo_full_name": repo_full_name,
+        "pr_number": pr_number,
+        "publish_to_github": effective_publish,
+    }
+
+
+@dashboard_router.get("/reviews/{review_id}/progress", response_model=ReviewProgressSnapshot)
+async def api_v1_review_progress(
+    review_id: str,
+    request: Request,
+) -> ReviewProgressSnapshot:
+    """Return live stage, percentage, active agents, elapsed seconds, and debate events."""
+    snapshot = _get_progress_store(request).get(review_id)
+    if snapshot is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Review progress '{review_id}' not found.",
         )
-        result = await orchestrator.process_job(
-            job,
-            github_client_override=github_client if should_close else None,
-        )
-    except httpx.HTTPStatusError as exc:
-        req_url = str(exc.request.url) if exc.request is not None else ""
-        source = "GitHub API" if "github.com" in req_url else f"LLM / Upstream API (model={settings.llm_model!r})"
-        raise HTTPException(
-            status_code=exc.response.status_code,
-            detail=f"{source} error ({exc.response.status_code} at {req_url}): {exc.response.text[:200]}",
-        ) from exc
-    except httpx.TimeoutException as exc:
-        req_url = str(exc.request.url) if exc.request is not None else ""
-        raise HTTPException(
-            status_code=status.HTTP_504_GATEWAY_TIMEOUT,
-            detail=f"Upstream request timed out after {settings.llm_timeout_seconds}s at {req_url} (model={settings.llm_model!r}). Increase LLM_TIMEOUT_SECONDS or use a faster model.",
-        ) from exc
-    except Exception as exc:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"{type(exc).__name__}: {exc}",
-        ) from exc
-    finally:
-        if should_close:
-            await github_client.close()
+    return snapshot
 
-    if isinstance(result, ConsensusReviewResult):
-        return result.audit_record
 
-    store = _get_audit_store(request)
-    latest = store.list_audits(limit=1, repo_full_name=repo_full_name)
-    if latest:
-        return latest[0]
-    raise HTTPException(
-        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-        detail="Review completed without producing a ConsensusAuditRecord.",
-    )
+@dashboard_router.get("/repos/{owner}/{repo}/prs/{pr_number}/progress")
+async def api_v1_pr_progress(
+    owner: str,
+    repo: str,
+    pr_number: int,
+    request: Request,
+) -> dict[str, Any]:
+    """Return the latest active or recently completed review progress for a PR."""
+    repo_full_name = f"{owner}/{repo}"
+    snapshot = _get_progress_store(request).get_latest_for_pr(repo_full_name, pr_number)
+    if snapshot is None:
+        return {
+            "review_id": None,
+            "repo_full_name": repo_full_name,
+            "pr_number": pr_number,
+            "stage": "idle",
+            "step_index": 0,
+            "percentage": 0,
+            "active_agents": [],
+            "elapsed_seconds": 0.0,
+            "events": [],
+            "audit_id": None,
+            "error": None,
+        }
+    return snapshot.model_dump(mode="json")
 
 
 @dashboard_router.get("/reviews/{review_id}/audit", response_model=ConsensusAuditRecord)

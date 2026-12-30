@@ -177,6 +177,10 @@ class MACQASSettings(BaseSettings):
         default="http://localhost:8080",
         description="Base URL of the decoupled Laravel System Dashboard for PR audit trail links.",
     )
+    macqas_state_db_path: str = Field(
+        default="data/macqas_state.db",
+        description="Path to SQLite state DB storing sanitized repo profiles and scrubbed audits (CR_09).",
+    )
 
     @field_validator("llm_do_sample")
     @classmethod

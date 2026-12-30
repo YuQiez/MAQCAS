@@ -1,7 +1,13 @@
-"""Review orchestration, multi-round debate, ephemeral SessionMemory, and cleanup."""
+"""Review orchestration, multi-round debate, live progress, ephemeral SessionMemory, and cleanup."""
 
 from src.orchestrator.debate import HARD_MAX_DEBATE_ROUNDS, DebateEngine
 from src.orchestrator.memory import SessionMemory
+from src.orchestrator.progress import (
+    ProgressEvent,
+    ReviewProgressSnapshot,
+    ReviewProgressStore,
+    ReviewStage,
+)
 from src.orchestrator.runner import (
     ConsensusReviewResult,
     EphemeralReviewSession,
@@ -13,6 +19,10 @@ __all__ = [
     "DebateEngine",
     "EphemeralReviewSession",
     "HARD_MAX_DEBATE_ROUNDS",
+    "ProgressEvent",
     "ReviewOrchestrator",
+    "ReviewProgressSnapshot",
+    "ReviewProgressStore",
+    "ReviewStage",
     "SessionMemory",
 ]

@@ -1,5 +1,6 @@
 .env
 dashboard/.env
+data/
 .venv/
 vendor/
 dashboard/vendor/

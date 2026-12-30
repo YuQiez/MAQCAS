@@ -4,7 +4,9 @@ namespace App\Http\Controllers;
 
 use App\Services\GitHubUserClient;
 use App\Services\MacqasClient;
+use App\Support\ReviewTextPresenter;
 use Illuminate\Http\Client\RequestException;
+use Illuminate\Http\JsonResponse;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\View\View;
@@ -26,12 +28,16 @@ class RepositoryController extends Controller
         $apiError = null;
 
         $initializedByName = [];
+        $initializedBranchesByName = [];
         try {
             foreach ($this->macqasClient->listRepositories() as $profile) {
                 $key = strtolower((string) ($profile['repo_full_name'] ?? ''));
-                if ($key !== '') {
-                    $initializedByName[$key] = $profile;
+                if ($key === '') {
+                    continue;
                 }
+                $initializedByName[$key] ??= $profile;
+                $branchName = (string) ($profile['branch'] ?? $profile['default_branch'] ?? 'main');
+                $initializedBranchesByName[$key][] = $branchName;
             }
         } catch (RequestException|\Throwable $e) {
             $apiError = 'Unable to reach MACQAS Core API: '.$e->getMessage();
@@ -48,7 +54,6 @@ class RepositoryController extends Controller
             }
         }
 
-        // Merge GitHub repos with any already-initialized MACQAS repos (handles stub mode cleanly).
         $merged = [];
         foreach ($githubRepos as $ghRepo) {
             $fullName = (string) ($ghRepo['full_name'] ?? '');
@@ -70,12 +75,33 @@ class RepositoryController extends Controller
                 'html_url' => (string) ($ghRepo['html_url'] ?? "https://github.com/{$fullName}"),
                 'updated_at' => (string) ($ghRepo['updated_at'] ?? ''),
                 'initialized' => $profile !== null,
+                'initialized_branches' => array_values(array_unique($initializedBranchesByName[$key] ?? [])),
                 'profile' => $profile,
             ];
         }
 
+        $publicByKey = [];
         foreach ($initializedByName as $key => $profile) {
-            if (isset($merged[$key])) {
+            $isExternal = (bool) ($profile['is_external'] ?? false)
+                || (($profile['access_mode'] ?? 'writable') === 'read_only_public');
+            if ($isExternal) {
+                $fullName = (string) ($profile['repo_full_name'] ?? '');
+                $parts = explode('/', $fullName, 2);
+                $publicByKey[$key] = [
+                    'full_name' => $fullName,
+                    'owner' => $parts[0] ?? '',
+                    'name' => $parts[1] ?? '',
+                    'default_branch' => (string) ($profile['branch'] ?? $profile['default_branch'] ?? 'main'),
+                    'access_mode' => (string) ($profile['access_mode'] ?? 'read_only_public'),
+                    'is_external' => true,
+                    'total_python_files' => (int) ($profile['total_python_files'] ?? 0),
+                    'dependencies' => is_array($profile['dependencies'] ?? null) ? $profile['dependencies'] : [],
+                    'initialized_branches' => array_values(array_unique($initializedBranchesByName[$key] ?? [])),
+                    'html_url' => "https://github.com/{$fullName}",
+                    'profile' => $profile,
+                ];
+            }
+            if (isset($merged[$key]) || $isExternal) {
                 continue;
             }
             $fullName = (string) ($profile['repo_full_name'] ?? '');
@@ -84,18 +110,20 @@ class RepositoryController extends Controller
                 'full_name' => $fullName,
                 'owner' => $parts[0] ?? '',
                 'name' => $parts[1] ?? '',
-                'default_branch' => (string) ($profile['default_branch'] ?? 'main'),
+                'default_branch' => (string) ($profile['branch'] ?? $profile['default_branch'] ?? 'main'),
                 'private' => false,
                 'language' => 'Python',
                 'description' => 'Initialized in MACQAS',
                 'html_url' => "https://github.com/{$fullName}",
                 'updated_at' => (string) ($profile['initialized_at'] ?? ''),
                 'initialized' => true,
+                'initialized_branches' => array_values(array_unique($initializedBranchesByName[$key] ?? [])),
                 'profile' => $profile,
             ];
         }
 
         $repositories = array_values($merged);
+        $publicRepositories = array_values($publicByKey);
         if ($search !== '') {
             $needle = strtolower($search);
             $repositories = array_values(array_filter(
@@ -104,11 +132,16 @@ class RepositoryController extends Controller
                     || str_contains(strtolower($r['description']), $needle)
                     || str_contains(strtolower($r['language']), $needle),
             ));
+            $publicRepositories = array_values(array_filter(
+                $publicRepositories,
+                static fn (array $r): bool => str_contains(strtolower($r['full_name']), $needle),
+            ));
         }
 
         return view('repositories.index', [
             'user' => $request->session()->get('macqas_user'),
             'repositories' => $repositories,
+            'publicRepositories' => $publicRepositories,
             'search' => $search,
             'hasLiveGithubToken' => $token !== '' && $token !== 'stub-local-oauth-token',
             'apiError' => $apiError,
@@ -116,25 +149,137 @@ class RepositoryController extends Controller
     }
 
     /**
-     * POST /repositories/initialize — Initialize or re-initialize a repository into MACQAS.
+     * POST /repositories/public — Validate a public GitHub repo URL/shorthand and initialize it.
+     */
+    public function addPublic(Request $request): RedirectResponse
+    {
+        $rawInput = trim((string) $request->input('repo_url', ''));
+        $parsed = $this->parseGitHubRepoInput($rawInput);
+        if ($parsed === null) {
+            return redirect()
+                ->route('repositories.index')
+                ->withInput()
+                ->withErrors([
+                    'public_repo' => 'Invalid GitHub repository URL or shorthand. Enter https://github.com/owner/repo or owner/repo.',
+                ]);
+        }
+
+        $owner = $parsed['owner'];
+        $repo = $parsed['repo'];
+        $fullName = $parsed['full_name'];
+        $token = (string) $request->session()->get('github_access_token', '');
+        $hasLiveToken = $token !== '' && $token !== 'stub-local-oauth-token';
+
+        $defaultBranch = 'main';
+        $accessMode = 'read_only_public';
+
+        if ($hasLiveToken) {
+            try {
+                $ghRepo = $this->githubClient->getRepository($token, $owner, $repo);
+                $fullName = (string) ($ghRepo['full_name'] ?? $fullName);
+                [$owner, $repo] = explode('/', $fullName, 2);
+                $defaultBranch = (string) ($ghRepo['default_branch'] ?? 'main');
+                $canPush = (bool) (($ghRepo['permissions']['push'] ?? false));
+                $accessMode = $canPush ? 'writable' : 'read_only_public';
+            } catch (RequestException $e) {
+                $status = $e->response?->status() ?? 0;
+                $msg = $status === 404
+                    ? "Repository '{$fullName}' was not found on GitHub or is private without access (HTTP 404)."
+                    : $this->formatGitHubError($e, "validating repository '{$fullName}'");
+
+                return redirect()
+                    ->route('repositories.index')
+                    ->withInput()
+                    ->withErrors(['public_repo' => $msg]);
+            } catch (\Throwable $e) {
+                return redirect()
+                    ->route('repositories.index')
+                    ->withInput()
+                    ->withErrors(['public_repo' => "Unable to validate '{$fullName}' on GitHub: ".$e->getMessage()]);
+            }
+        }
+
+        try {
+            $this->macqasClient->initializeRepository(
+                repoFullName: $fullName,
+                branch: $defaultBranch,
+                githubAccessToken: $hasLiveToken ? $token : null,
+                accessMode: $accessMode,
+                isExternal: true,
+            );
+        } catch (RequestException $e) {
+            return redirect()
+                ->route('repositories.index')
+                ->withInput()
+                ->withErrors(['public_repo' => 'Failed to initialize public repository: '.$this->extractErrorMessage($e)]);
+        } catch (\Throwable $e) {
+            return redirect()
+                ->route('repositories.index')
+                ->withInput()
+                ->withErrors(['public_repo' => 'Failed to initialize public repository: '.$e->getMessage()]);
+        }
+
+        $modeNote = $accessMode === 'read_only_public'
+            ? 'Public · Read-Only mode (dashboard-only reviews without posting to GitHub).'
+            : 'Writable mode (push access detected).';
+
+        return redirect()
+            ->route('repositories.show', ['owner' => $owner, 'repo' => $repo, 'branch' => $defaultBranch])
+            ->with('status', "Added {$fullName}@{$defaultBranch} — {$modeNote}");
+    }
+
+    /**
+     * DELETE /repositories/{owner}/{repo} — Untrack an external public repo from local SQLite state.
+     */
+    public function remove(string $owner, string $repo, Request $request): RedirectResponse
+    {
+        try {
+            $this->macqasClient->deleteRepository($owner, $repo);
+        } catch (RequestException $e) {
+            return redirect()
+                ->route('repositories.index')
+                ->withErrors(['public_repo' => "Unable to remove {$owner}/{$repo}: ".$this->extractErrorMessage($e)]);
+        } catch (\Throwable $e) {
+            return redirect()
+                ->route('repositories.index')
+                ->withErrors(['public_repo' => "Unable to remove {$owner}/{$repo}: ".$e->getMessage()]);
+        }
+
+        return redirect()
+            ->route('repositories.index')
+            ->with('status', "Removed {$owner}/{$repo} from MACQAS (your GitHub account is unaffected).");
+    }
+
+    /**
+     * POST /repositories/initialize — Initialize or re-initialize a (repo, branch) into MACQAS SQLite store.
      */
     public function initialize(Request $request): RedirectResponse
     {
         $validated = $request->validate([
             'repo_full_name' => ['required', 'string', 'regex:/^[^\/]+\/[^\/]+$/'],
+            'branch' => ['nullable', 'string', 'min:1'],
             'default_branch' => ['nullable', 'string', 'min:1'],
+            'access_mode' => ['nullable', 'in:writable,read_only_public'],
+            'is_external' => ['nullable', 'boolean'],
         ]);
 
         $repoFullName = (string) $validated['repo_full_name'];
-        $defaultBranch = (string) ($validated['default_branch'] ?: 'main');
+        $branch = trim((string) ($validated['branch'] ?? $validated['default_branch'] ?? 'main')) ?: 'main';
+        if ($branch === 'all') {
+            $branch = 'main';
+        }
+        $accessMode = (string) ($validated['access_mode'] ?? 'writable');
+        $isExternal = (bool) ($validated['is_external'] ?? ($accessMode === 'read_only_public'));
         $token = (string) $request->session()->get('github_access_token', '');
         $ephemeralToken = ($token !== '' && $token !== 'stub-local-oauth-token') ? $token : null;
 
         try {
             $this->macqasClient->initializeRepository(
                 repoFullName: $repoFullName,
-                defaultBranch: $defaultBranch,
+                branch: $branch,
                 githubAccessToken: $ephemeralToken,
+                accessMode: $accessMode,
+                isExternal: $isExternal,
             );
         } catch (RequestException $e) {
             return redirect()
@@ -149,28 +294,91 @@ class RepositoryController extends Controller
         [$owner, $repo] = explode('/', $repoFullName, 2);
 
         return redirect()
-            ->route('repositories.show', ['owner' => $owner, 'repo' => $repo])
-            ->with('status', "Repository {$repoFullName} initialized in MACQAS (sanitized context only; zero raw source persisted).");
+            ->route('repositories.show', ['owner' => $owner, 'repo' => $repo, 'branch' => $branch])
+            ->with('status', "Initialized {$repoFullName}@{$branch} (persisted in SQLite; zero raw source stored).");
     }
 
     /**
-     * Per-Repository PR Dashboard & Action Center (/repositories/{owner}/{repo}).
+     * Per-Repository PR Dashboard & Action Center (/repositories/{owner}/{repo}?branch=...).
      */
     public function show(string $owner, string $repo, Request $request): View
     {
         $repoFullName = "{$owner}/{$repo}";
         $token = (string) $request->session()->get('github_access_token', '');
+        $hasLiveToken = $token !== '' && $token !== 'stub-local-oauth-token';
         $apiError = null;
 
-        $repoProfile = null;
-        try {
-            $repoProfile = $this->macqasClient->getRepository($owner, $repo);
-        } catch (RequestException $e) {
-            if (! $e->response || $e->response->status() !== 404) {
-                $apiError = 'Unable to load repository profile: '.$this->extractErrorMessage($e);
+        // Discover branches, default branch, and push permissions via GitHub REST API.
+        $branches = [];
+        $defaultBranch = 'main';
+        $githubCanPush = null;
+        if ($hasLiveToken) {
+            try {
+                $repoDetails = $this->githubClient->getRepository($token, $owner, $repo);
+                if (! empty($repoDetails['default_branch'])) {
+                    $defaultBranch = (string) $repoDetails['default_branch'];
+                }
+                if (isset($repoDetails['permissions']) && is_array($repoDetails['permissions'])) {
+                    $githubCanPush = (bool) ($repoDetails['permissions']['push'] ?? false);
+                }
+            } catch (\Throwable) {
+                // Non-fatal; fall back to initialized profile or main.
             }
-        } catch (\Throwable $e) {
-            $apiError = 'Unable to reach MACQAS Core API: '.$e->getMessage();
+
+            try {
+                foreach ($this->githubClient->listBranches($token, $owner, $repo) as $branchEntry) {
+                    $name = (string) ($branchEntry['name'] ?? '');
+                    if ($name !== '') {
+                        $branches[] = $name;
+                    }
+                }
+            } catch (RequestException $e) {
+                $apiError = $this->formatGitHubError($e, "listing branches for {$repoFullName}");
+            } catch (\Throwable) {
+                // Fall back gracefully.
+            }
+        }
+
+        // Load all initialized branch profiles for this repo from persistent SQLite via FastAPI.
+        $initializedProfiles = [];
+        try {
+            $initializedProfiles = $this->macqasClient->listRepositories($repoFullName);
+        } catch (RequestException|\Throwable $e) {
+            $apiError ??= 'Unable to load repository state: '.$e->getMessage();
+        }
+
+        $initializedBranches = [];
+        foreach ($initializedProfiles as $prof) {
+            $bName = (string) ($prof['branch'] ?? $prof['default_branch'] ?? 'main');
+            $initializedBranches[$bName] = $prof;
+            if (! in_array($bName, $branches, true)) {
+                $branches[] = $bName;
+            }
+        }
+
+        if (! empty($initializedProfiles) && ! $hasLiveToken) {
+            $defaultBranch = (string) ($initializedProfiles[0]['branch'] ?? $initializedProfiles[0]['default_branch'] ?? 'main');
+        }
+        if (! in_array($defaultBranch, $branches, true)) {
+            array_unshift($branches, $defaultBranch);
+        }
+
+        $requestedBranch = trim((string) $request->query('branch', ''));
+        $selectedBranch = $requestedBranch !== '' ? $requestedBranch : $defaultBranch;
+        $targetInitBranch = $selectedBranch === 'all' ? $defaultBranch : $selectedBranch;
+
+        // Fetch branch-scoped repository profile (or latest when viewing all branches).
+        $repoProfile = $initializedBranches[$targetInitBranch] ?? null;
+        if ($repoProfile === null) {
+            try {
+                $repoProfile = $this->macqasClient->getRepository($owner, $repo, $targetInitBranch);
+            } catch (RequestException $e) {
+                if (! $e->response || $e->response->status() !== 404) {
+                    $apiError ??= 'Unable to load repository profile: '.$this->extractErrorMessage($e);
+                }
+            } catch (\Throwable) {
+                // Not initialized for this branch yet.
+            }
         }
 
         $hub = [
@@ -194,7 +402,7 @@ class RepositoryController extends Controller
             $apiError ??= 'Unable to load repository metrics: '.$e->getMessage();
         }
 
-        // Index latest MACQAS audits by PR number and hydrate full consensus transcripts.
+        // Index latest MACQAS audits by PR number and hydrate full debate transcripts.
         $auditsByPr = [];
         foreach (($hub['recent_prs'] ?? []) as $summary) {
             $prNum = (int) ($summary['pr_number'] ?? 0);
@@ -204,18 +412,21 @@ class RepositoryController extends Controller
             $reviewId = (string) ($summary['review_id'] ?? '');
             if ($reviewId !== '') {
                 try {
-                    $auditsByPr[$prNum] = $this->macqasClient->getReviewAudit($reviewId);
+                    $auditsByPr[$prNum] = ReviewTextPresenter::normalizeAudit(
+                        $this->macqasClient->getReviewAudit($reviewId)
+                    );
                 } catch (\Throwable) {
-                    $auditsByPr[$prNum] = $summary;
+                    $auditsByPr[$prNum] = ReviewTextPresenter::normalizeAudit($summary);
                 }
             }
         }
 
-        // Fetch live PRs from GitHub using the user's OAuth token.
+        // Fetch live PRs filtered by base branch (unless 'all').
         $githubPrs = [];
-        if ($token !== '' && $token !== 'stub-local-oauth-token') {
+        if ($hasLiveToken) {
             try {
-                $githubPrs = $this->githubClient->listPullRequests($token, $owner, $repo);
+                $baseFilter = $selectedBranch === 'all' ? null : $selectedBranch;
+                $githubPrs = $this->githubClient->listPullRequests($token, $owner, $repo, $baseFilter);
             } catch (RequestException $e) {
                 $apiError = $this->formatGitHubError($e, "loading pull requests for {$repoFullName}");
             } catch (\Throwable $e) {
@@ -240,69 +451,158 @@ class RepositoryController extends Controller
                 title: (string) ($pr['title'] ?? "PR #{$num}"),
                 author: (string) ($pr['user']['login'] ?? 'unknown'),
                 state: $displayState,
+                baseBranch: (string) ($pr['base']['ref'] ?? $defaultBranch),
+                headBranch: (string) ($pr['head']['ref'] ?? ''),
                 htmlUrl: (string) ($pr['html_url'] ?? "https://github.com/{$repoFullName}/pull/{$num}"),
                 headSha: (string) ($pr['head']['sha'] ?? ''),
                 audit: $audit,
             );
         }
 
-        // Include any MACQAS-audited PRs not returned in the GitHub list (e.g. local stub mode).
-        foreach ($auditsByPr as $num => $audit) {
-            if (isset($seenPrNumbers[$num])) {
-                continue;
+        if (! $hasLiveToken) {
+            foreach ($auditsByPr as $num => $audit) {
+                if (isset($seenPrNumbers[$num])) {
+                    continue;
+                }
+                $pullRequests[] = $this->buildMergedPrRow(
+                    number: $num,
+                    title: (string) ($audit['pr_title'] ?? "PR #{$num}"),
+                    author: 'github-pr',
+                    state: 'open',
+                    baseBranch: $defaultBranch,
+                    headBranch: '',
+                    htmlUrl: "https://github.com/{$repoFullName}/pull/{$num}",
+                    headSha: (string) ($audit['head_sha'] ?? ''),
+                    audit: $audit,
+                );
             }
-            $pullRequests[] = $this->buildMergedPrRow(
-                number: $num,
-                title: (string) ($audit['pr_title'] ?? "PR #{$num}"),
-                author: 'github-pr',
-                state: 'open',
-                htmlUrl: "https://github.com/{$repoFullName}/pull/{$num}",
-                headSha: (string) ($audit['head_sha'] ?? ''),
-                audit: $audit,
-            );
         }
+
+        $activePr = (int) $request->query('active_pr', 0);
+        $activeReviewId = trim((string) $request->query('active_review', ''));
+
+        $fallbackProfile = $repoProfile ?? ($initializedProfiles[0] ?? null);
+        $storedMode = is_array($fallbackProfile) ? (string) ($fallbackProfile['access_mode'] ?? '') : '';
+        if ($storedMode === 'read_only_public' || $storedMode === 'writable') {
+            $accessMode = $storedMode;
+        } elseif ($githubCanPush === false) {
+            $accessMode = 'read_only_public';
+        } else {
+            $accessMode = 'writable';
+        }
+        $isReadOnlyPublic = $accessMode === 'read_only_public';
+        $isExternal = is_array($fallbackProfile) ? (bool) ($fallbackProfile['is_external'] ?? $isReadOnlyPublic) : $isReadOnlyPublic;
 
         return view('repositories.show', [
             'user' => $request->session()->get('macqas_user'),
             'owner' => $owner,
             'repo' => $repo,
             'repoFullName' => $repoFullName,
+            'branches' => $branches,
+            'defaultBranch' => $defaultBranch,
+            'selectedBranch' => $selectedBranch,
+            'targetInitBranch' => $targetInitBranch,
+            'initializedBranches' => array_keys($initializedBranches),
             'repoProfile' => $repoProfile,
+            'accessMode' => $accessMode,
+            'isReadOnlyPublic' => $isReadOnlyPublic,
+            'isExternal' => $isExternal,
             'hub' => $hub,
             'observability' => $observability,
             'pullRequests' => $pullRequests,
-            'hasLiveGithubToken' => $token !== '' && $token !== 'stub-local-oauth-token',
+            'activePr' => $activePr,
+            'activeReviewId' => $activeReviewId,
+            'hasLiveGithubToken' => $hasLiveToken,
             'apiError' => $apiError,
         ]);
     }
 
     /**
-     * POST /repositories/{owner}/{repo}/prs/{number}/review — Run / Re-run MACQAS AI Review.
+     * POST /repositories/{owner}/{repo}/prs/{number}/review — Launch async MACQAS AI Review.
      */
-    public function triggerReview(string $owner, string $repo, int $number, Request $request): RedirectResponse
+    public function triggerReview(string $owner, string $repo, int $number, Request $request): RedirectResponse|JsonResponse
     {
         $token = (string) $request->session()->get('github_access_token', '');
         $ephemeralToken = ($token !== '' && $token !== 'stub-local-oauth-token') ? $token : null;
+        $branch = trim((string) $request->input('branch', ''));
+        $publishParam = $request->input('publish_to_github');
+        $publishToGithub = $publishParam !== null
+            ? filter_var($publishParam, FILTER_VALIDATE_BOOLEAN, FILTER_NULL_ON_FAILURE)
+            : null;
 
         try {
-            $audit = $this->macqasClient->triggerPullRequestReview($owner, $repo, $number, $ephemeralToken);
+            $queued = $this->macqasClient->triggerPullRequestReview(
+                owner: $owner,
+                repo: $repo,
+                prNumber: $number,
+                githubAccessToken: $ephemeralToken,
+                branch: $branch !== '' ? $branch : null,
+                publishToGithub: $publishToGithub,
+            );
         } catch (RequestException $e) {
+            $msg = "Failed to launch MACQAS review for PR #{$number}: ".$this->extractErrorMessage($e);
+            if ($request->expectsJson()) {
+                return response()->json(['error' => $msg], 502);
+            }
+
             return redirect()
-                ->route('repositories.show', ['owner' => $owner, 'repo' => $repo])
-                ->withErrors(['pr_action' => "Failed to run MACQAS review for PR #{$number}: ".$this->extractErrorMessage($e)]);
+                ->route('repositories.show', ['owner' => $owner, 'repo' => $repo, 'branch' => $branch ?: null])
+                ->withErrors(['pr_action' => $msg]);
         } catch (\Throwable $e) {
+            $msg = "Failed to launch MACQAS review for PR #{$number}: ".$e->getMessage();
+            if ($request->expectsJson()) {
+                return response()->json(['error' => $msg], 502);
+            }
+
             return redirect()
-                ->route('repositories.show', ['owner' => $owner, 'repo' => $repo])
-                ->withErrors(['pr_action' => "Failed to run MACQAS review for PR #{$number}: ".$e->getMessage()]);
+                ->route('repositories.show', ['owner' => $owner, 'repo' => $repo, 'branch' => $branch ?: null])
+                ->withErrors(['pr_action' => $msg]);
         }
 
-        $rounds = (int) ($audit['debate_rounds_executed'] ?? 1);
-        $autoPosted = (int) ($audit['auto_posted_count'] ?? 0);
-        $humanReview = (int) ($audit['human_review_count'] ?? 0);
+        if ($request->expectsJson()) {
+            return response()->json($queued, 202);
+        }
+
+        $reviewId = (string) ($queued['review_id'] ?? '');
 
         return redirect()
-            ->route('repositories.show', ['owner' => $owner, 'repo' => $repo])
-            ->with('status', "MACQAS consensus review completed for PR #{$number} ({$rounds} round(s), {$autoPosted} auto-posted, {$humanReview} flagged for human review).");
+            ->route('repositories.show', [
+                'owner' => $owner,
+                'repo' => $repo,
+                'branch' => $branch ?: null,
+                'active_pr' => $number,
+                'active_review' => $reviewId,
+            ])
+            ->with('status', "Multi-agent review started for PR #{$number} (ID: {$reviewId}). Live debate progress is streaming below.");
+    }
+
+    /**
+     * GET /repositories/{owner}/{repo}/prs/{number}/progress — JSON proxy to FastAPI live progress.
+     */
+    public function prProgress(string $owner, string $repo, int $number, Request $request): JsonResponse
+    {
+        $reviewId = trim((string) $request->query('review_id', ''));
+        try {
+            $progress = $reviewId !== ''
+                ? $this->macqasClient->getReviewProgress($reviewId)
+                : $this->macqasClient->getPullRequestProgress($owner, $repo, $number);
+
+            return response()->json($progress);
+        } catch (RequestException $e) {
+            $status = $e->response?->status() ?? 502;
+
+            return response()->json([
+                'stage' => 'failed',
+                'error' => $this->extractErrorMessage($e),
+                'events' => [],
+            ], $status === 404 ? 404 : 502);
+        } catch (\Throwable $e) {
+            return response()->json([
+                'stage' => 'failed',
+                'error' => $e->getMessage(),
+                'events' => [],
+            ], 502);
+        }
     }
 
     /**
@@ -507,6 +807,8 @@ class RepositoryController extends Controller
         string $title,
         string $author,
         string $state,
+        string $baseBranch,
+        string $headBranch,
         string $htmlUrl,
         string $headSha,
         ?array $audit,
@@ -528,10 +830,45 @@ class RepositoryController extends Controller
             'title' => $title,
             'author' => $author,
             'state' => $state,
+            'base_branch' => $baseBranch,
+            'head_branch' => $headBranch,
             'html_url' => $htmlUrl,
             'head_sha' => $headSha,
             'audit' => $audit,
             'has_unaddressed_critical' => $hasUnaddressedCritical,
+        ];
+    }
+
+    /**
+     * Parse either a GitHub URL (https://github.com/owner/repo[.git][/]) or owner/repo shorthand.
+     *
+     * @return array{owner: string, repo: string, full_name: string}|null
+     */
+    public function parseGitHubRepoInput(string $rawInput): ?array
+    {
+        $trimmed = trim($rawInput);
+        if ($trimmed === '') {
+            return null;
+        }
+
+        if (preg_match('/^(?:https?:\/\/)?(?:www\.)?github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?\/?$/i', $trimmed, $m)) {
+            $owner = $m[1];
+            $repo = $m[2];
+        } elseif (preg_match('/^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?\/?$/', $trimmed, $m)) {
+            $owner = $m[1];
+            $repo = $m[2];
+        } else {
+            return null;
+        }
+
+        if (in_array($owner, ['.', '..'], true) || in_array($repo, ['.', '..'], true)) {
+            return null;
+        }
+
+        return [
+            'owner' => $owner,
+            'repo' => $repo,
+            'full_name' => "{$owner}/{$repo}",
         ];
     }
 

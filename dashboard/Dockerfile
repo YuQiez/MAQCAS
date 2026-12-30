@@ -1,7 +1,8 @@
 FROM php:8.3-cli-alpine
 
 RUN apk add --no-cache git unzip libzip-dev libxml2-dev oniguruma-dev \
-    && docker-php-ext-install mbstring xml dom zip
+    && docker-php-ext-install mbstring xml dom zip \
+    && printf "upload_max_filesize=32M\npost_max_size=36M\nmemory_limit=256M\n" > /usr/local/etc/php/conf.d/99-uploads.ini
 
 COPY --from=composer:2 /usr/bin/composer /usr/bin/composer
 
